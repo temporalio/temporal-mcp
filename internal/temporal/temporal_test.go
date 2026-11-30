@@ -272,10 +272,19 @@ func TestClientIdentityHeaders(t *testing.T) {
 				}
 			}
 
-			var methods []string
+			var methods, first []string
 			for len(calls) > 0 {
 				rpc := <-calls
 				methods = append(methods, rpc.method)
+				if first == nil {
+					first = rpc.md.Get(ToolCallIDHeader)
+				}
+				if got := rpc.md.Get(ToolCallIDHeader); len(got) != 1 || got[0] == "" || !slices.Equal(got, first) {
+					t.Errorf("%s %s = %v, want one ID, the same on every call of the tool call (%v)", rpc.method, ToolCallIDHeader, got, first)
+				}
+				if got, want := rpc.md.Get(ToolCallNameHeader), []string{"t"}; !slices.Equal(got, want) {
+					t.Errorf("%s %s = %v, want %v", rpc.method, ToolCallNameHeader, got, want)
+				}
 				if got, want := rpc.md.Get("client-name"), []string{"temporal-mcp"}; !slices.Equal(got, want) {
 					t.Errorf("%s client-name = %v, want %v", rpc.method, got, want)
 				}

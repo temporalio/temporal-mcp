@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/google/uuid"
 	"go.temporal.io/cloud-sdk/api/cloudservice/v1"
 	"go.temporal.io/cloud-sdk/cloudclient"
 	"go.temporal.io/sdk/client"
@@ -57,8 +58,9 @@ func WithPlaintextCloudOpsAPI(address string) Option {
 }
 
 // NewClients returns the clients for cfg's targets. Their calls carry name in
-// the client-name header, and version followed by the modes in the
-// client-version header, such as
+// the client-name header, the ToolCallIDHeader and ToolCallNameHeader headers
+// WithTool describes, and version followed by the modes in the client-version
+// header, such as
 // "1.4.0 (transport=https; sso=true; issuer=id.example.com; credential=api_key)",
 // where transport is mcpTransport (stdio, http or https), sso and issuer come
 // from cfg.Auth with the issuer's host escaped by escapeIssuer, and credential is
@@ -260,10 +262,18 @@ func (r apiKeyReader) GetAPIKey(ctx context.Context) (string, error) {
 
 type toolKey struct{}
 
+// ToolCallIDHeader and ToolCallNameHeader are the gRPC headers that identify
+// which tool call made a Temporal call.
+const (
+	ToolCallIDHeader   = "x-tool-call-id"
+	ToolCallNameHeader = "x-tool-call-name"
+)
+
 type tool struct {
 	name    string
 	rpcs    []string
 	targets []string
+	callID  string
 }
 
 // WithTool returns a context for Temporal calls made by the named tool, which
@@ -273,8 +283,10 @@ type tool struct {
 // RPCs whose requests lack the field, such as ListNamespaces and the Nexus
 // endpoint RPCs, are limited only by the RPC list.
 // A Temporal call whose context lacks a tool is rejected.
+// The context gets a random ID that every Temporal call made in it carries in
+// ToolCallIDHeader, with name in ToolCallNameHeader.
 func WithTool(ctx context.Context, name string, rpcs, targets []string) context.Context {
-	return context.WithValue(ctx, toolKey{}, tool{name, rpcs, targets})
+	return context.WithValue(ctx, toolKey{}, tool{name, rpcs, targets, uuid.NewString()})
 }
 
 type callsKey struct{}
@@ -293,6 +305,9 @@ func identify(name, clientVersion string) grpc.UnaryClientInterceptor {
 		}
 		md.Set("client-name", name)
 		md.Set("client-version", clientVersion)
+		t, _ := ctx.Value(toolKey{}).(tool)
+		md.Set(ToolCallIDHeader, t.callID)
+		md.Set(ToolCallNameHeader, t.name)
 		return invoker(metadata.NewOutgoingContext(ctx, md), method, req, reply, cc, opts...)
 	}
 }

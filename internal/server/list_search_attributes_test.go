@@ -29,16 +29,18 @@ import (
 
 type fakeCloudService struct {
 	cloudservice.UnimplementedCloudServiceServer
-	mu    sync.Mutex
-	calls []string
-	err   error
+	mu      sync.Mutex
+	calls   []string
+	callIDs []string
+	err     error
 }
 
 func (f *fakeCloudService) GetNamespace(ctx context.Context, req *cloudservice.GetNamespaceRequest) (*cloudservice.GetNamespaceResponse, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, req.GetNamespace()+" "+strings.Join(md.Get("authorization"), ","))
+	f.calls = append(f.calls, req.GetNamespace()+" "+strings.Join(md.Get("authorization"), ",")+" "+strings.Join(md.Get(temporal.ToolCallNameHeader), ","))
+	f.callIDs = append(f.callIDs, md.Get(temporal.ToolCallIDHeader)...)
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -138,8 +140,11 @@ func TestListSearchAttributesOnCloud(t *testing.T) {
 		}
 		fake.mu.Lock()
 		defer fake.mu.Unlock()
-		if want := []string{"orders.acct1 Bearer key-1", "orders.acct1 Bearer key-2"}; !reflect.DeepEqual(fake.calls, want) {
+		if want := []string{"orders.acct1 Bearer key-1 list_search_attributes", "orders.acct1 Bearer key-2 list_search_attributes"}; !reflect.DeepEqual(fake.calls, want) {
 			t.Errorf("Cloud Ops API calls = %q, want %q", fake.calls, want)
+		}
+		if ids := fake.callIDs; len(ids) != 2 || ids[0] == ids[1] {
+			t.Errorf("Cloud Ops API calls' %s = %q, want a different ID for each tool call", temporal.ToolCallIDHeader, ids)
 		}
 	})
 

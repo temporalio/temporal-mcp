@@ -26,7 +26,7 @@ type targetsKey struct{}
 // every other tool call the targets its caller may use the tool on, or, for
 // list_available_targets, the targets its caller may use any tool on, under the
 // config of the snapshot that pin gave the request. access maps each tool to
-// "read" or "write". Without auth, tools that write require AllowUnauthenticatedWrites.
+// "read" or "write". Without auth, tools that write require AllowWrites.
 func authorize(access map[string]string) mcp.Middleware {
 	callerGrants := func(sn *snapshot, req mcp.Request) map[string][]string {
 		if sn.cfg.Auth != nil {
@@ -34,7 +34,7 @@ func authorize(access map[string]string) mcp.Middleware {
 		}
 		g := map[string][]string{}
 		for tool := range access {
-			if sn.cfg.AllowUnauthenticatedWrites || offeredWithoutWrites(access, tool) {
+			if sn.cfg.AllowWrites || offeredWithoutWrites(access, tool) {
 				g[tool] = sn.targets
 			}
 		}
@@ -104,7 +104,7 @@ func grants(cfg *config.Config, req mcp.Request, access map[string]string) map[s
 	g := map[string][]string{}
 	for _, p := range callerProfiles(cfg.Authorization, req) {
 		for _, tool := range p.Tools {
-			if !offeredWithoutWrites(access, tool) && !(cfg.AllowWritesInProfiles && p.AllowWrites) {
+			if !offeredWithoutWrites(access, tool) && !(cfg.AllowWrites && p.AllowWrites) {
 				continue
 			}
 			g[tool] = append(g[tool], p.Targets...)
@@ -140,7 +140,7 @@ func startableWorkflows(cfg *config.Config, req mcp.Request, t *config.Target) [
 	}
 	var types []string
 	for _, p := range callerProfiles(cfg.Authorization, req) {
-		if cfg.AllowWritesInProfiles && p.AllowWrites && slices.Contains(p.Targets, t.Name) {
+		if cfg.AllowWrites && p.AllowWrites && slices.Contains(p.Targets, t.Name) {
 			types = append(types, p.Workflows...)
 		}
 	}
@@ -174,8 +174,8 @@ func resolveProfileTools(cfg *config.Config, tools []string, access map[string]s
 	var errs []error
 	for _, name := range slices.Sorted(maps.Keys(a.Profiles)) {
 		p := a.Profiles[name]
-		if p.AllowWrites && !cfg.AllowWritesInProfiles {
-			logger.Warn("ignoring profile allow_writes because allow_writes_in_profiles is not true", "profile", name)
+		if p.AllowWrites && !cfg.AllowWrites {
+			logger.Warn("ignoring profile allow_writes because the top-level allow_writes is not true", "profile", name)
 		}
 		for _, f := range []struct {
 			key   string

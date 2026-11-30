@@ -43,10 +43,9 @@ type Config struct {
 	Auth *Auth `yaml:"auth"`
 	// Authorization decides which tools each caller may use on which targets. It is required with Auth and not allowed without it.
 	Authorization *Authorization `yaml:"authorization"`
-	// AllowUnauthenticatedWrites, when true, lets stdio and HTTP without Auth use tools that write.
-	AllowUnauthenticatedWrites bool `yaml:"allow_unauthenticated_writes"`
-	// AllowWritesInProfiles, when true, lets profiles with AllowWrites give tools that write.
-	AllowWritesInProfiles bool `yaml:"allow_writes_in_profiles"`
+	// AllowWrites, when true, lets the server offer and run the tools that write, such as start_workflow. With
+	// Authorization, only the profiles with their own AllowWrites give them.
+	AllowWrites bool `yaml:"allow_writes"`
 	// AuditLogFile is the path of the file the server appends audit records to; stdout, or stderr over stdio, if empty.
 	AuditLogFile string `yaml:"audit_log_file"`
 	// ErrorLogFile is the path of the file the server appends its logs to; stderr if empty.
@@ -97,7 +96,7 @@ type Authorization struct {
 // Its tools are Tools, plus list_startable_workflows if Tools has start_workflow, or, if
 // Tools is nil, every read-only tool except list_startable_workflows and those in ToolsDeny.
 // A tool that writes, such as start_workflow, is available only when both
-// Config.AllowWritesInProfiles and AllowWrites are true.
+// Config.AllowWrites and AllowWrites are true.
 type Profile struct {
 	Tools       []string `yaml:"tools"`
 	ToolsDeny   []string `yaml:"tools_deny"`

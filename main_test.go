@@ -314,8 +314,7 @@ func TestStdio(t *testing.T) {
 		wantWrites  bool
 	}{
 		{"default", "", false},
-		{"profiles only", "allow_writes_in_profiles: true\n", false},
-		{"unauthenticated writes", "allow_unauthenticated_writes: true\n", true},
+		{"allow_writes", "allow_writes: true\n", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			configPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -411,7 +410,7 @@ func TestExitsWithoutServing(t *testing.T) {
 		"auth:\n  resource: https://mcp.example.com/mcp\n  issuer: https://idp.example.com\n  audience: operator\n  required_scopes: [temporal.read]\n" +
 		"authorization:\n  profiles: {p: {tools: [get_workflows, terminate_workflow], targets: [a]}, q: {tools_deny: [terminate_workflow], targets: [a]},\n" +
 		"    r: {tools_deny: [list_available_targets, check_connection, get_workflows, get_workflow_history, get_workflow_history_summary, get_task_queues, search_workflows, count_workflows, list_search_attributes], targets: [a]}}\n  rules: [{claim_name: sub, claim_value: alice, profile: p}]\n")
-	workflows := writeConfig("listen: 127.0.0.1:0\nallow_writes_in_profiles: true\ntargets:\n  - {name: a, description: x, address: \"a:7233\", namespace: default, workflows: [{type: W, task_queue: q}]}\n" +
+	workflows := writeConfig("listen: 127.0.0.1:0\ntargets:\n  - {name: a, description: x, address: \"a:7233\", namespace: default, workflows: [{type: W, task_queue: q}]}\n" +
 		"auth:\n  resource: https://mcp.example.com/mcp\n  issuer: https://idp.example.com\n  audience: operator\n  required_scopes: [temporal.read]\n" +
 		"authorization:\n  profiles: {s: {tools: [start_workflow], targets: [a]}, w: {tools: [get_workflows], workflows: [W], targets: [a]}, d: {workflows: [W], targets: [a]},\n" +
 		"    l: {tools: [start_workflow, list_startable_workflows], workflows: [W], targets: [a]}, n: {tools_deny: [list_startable_workflows], targets: [a]}}\n  rules: [{claim_name: sub, claim_value: alice, profile: s}]\n")

@@ -76,7 +76,7 @@ func TestAuthorization(t *testing.T) {
 	t.Cleanup(gs.Stop)
 
 	yaml := fmt.Sprintf(`listen: 127.0.0.1:0
-allow_writes_in_profiles: true
+allow_writes: true
 targets:
   - {name: payments-prod, aliases: [pp], description: x, address: %[1]q, namespace: a}
   - {name: payments-staging, description: x, address: %[3]q, namespace: b}
@@ -363,17 +363,15 @@ authorization:
 			wantWarnings        int
 		}{
 			{"omitted", "", true, false, 2},
-			{"false", "allow_writes_in_profiles: false\n", true, false, 2},
+			{"false", "allow_writes: false\n", true, false, 2},
 			{"disabled profiles", "", false, false, 1},
-			{"enabled", "allow_writes_in_profiles: true\n", true, true, 0},
-			{"profile false", "allow_writes_in_profiles: true\n", false, false, 0},
-			{"disabled again", "allow_writes_in_profiles: false\n", true, false, 2},
-			{"unauthenticated flag only", "allow_unauthenticated_writes: true\n", true, false, 2},
-			{"unauthenticated flag with read-only profile", "allow_unauthenticated_writes: true\nallow_writes_in_profiles: true\n", false, false, 0},
+			{"enabled", "allow_writes: true\n", true, true, 0},
+			{"profile false", "allow_writes: true\n", false, false, 0},
+			{"disabled again", "allow_writes: false\n", true, false, 2},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				data := strings.NewReplacer(
-					"allow_writes_in_profiles: true\n", tt.optIn,
+					"allow_writes: true\n", tt.optIn,
 					"namespace: c}", "namespace: c, workflows: [{type: A, task_queue: q}]}",
 					"dev: {tools: [list_available_targets, get_workflows, search_workflows, count_workflows, list_search_attributes], targets: [payments-staging]}", fmt.Sprintf("dev: {tools: [get_workflows, start_workflow], workflows: [A], targets: [orders-prod], allow_writes: %t}", tt.profile),
 				).Replace(yaml)
@@ -406,7 +404,7 @@ authorization:
 					if i == 1 {
 						wantProfile = "dev"
 					}
-					if record.Level != "WARN" || record.Profile != wantProfile || !strings.Contains(record.Msg, "ignoring profile allow_writes because allow_writes_in_profiles is not true") {
+					if record.Level != "WARN" || record.Profile != wantProfile || !strings.Contains(record.Msg, "ignoring profile allow_writes because the top-level allow_writes is not true") {
 						t.Errorf("warning = %s, want WARN naming profile %q and the ignored setting", line, wantProfile)
 					}
 				}
@@ -447,7 +445,7 @@ func (fakeOperatorService) ListSearchAttributes(context.Context, *operatorservic
 	return &operatorservice.ListSearchAttributesResponse{CustomAttributes: map[string]enums.IndexedValueType{"CustomerId": enums.INDEXED_VALUE_TYPE_KEYWORD}}, nil
 }
 
-func TestNoAuthRequiresAllowUnauthenticatedWrites(t *testing.T) {
+func TestNoAuthRequiresAllowWrites(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(t.Output(), nil))
 	load := func(flags string) (*config.Config, *temporal.Clients) {
 		t.Helper()
@@ -473,10 +471,8 @@ func TestNoAuthRequiresAllowUnauthenticatedWrites(t *testing.T) {
 		wantWrites bool
 	}{
 		{"", false},
-		{"allow_writes_in_profiles: true\n", false},
-		{"allow_unauthenticated_writes: true\n", true},
-		{"allow_unauthenticated_writes: true\nallow_writes_in_profiles: true\n", true},
-		{"allow_unauthenticated_writes: false\nallow_writes_in_profiles: true\n", false},
+		{"allow_writes: true\n", true},
+		{"allow_writes: false\n", false},
 	} {
 		next, nextClients := load(tt.flags)
 		if err := s.Reload(next, nextClients, newRenderer(t, next, logger)); err != nil {
@@ -524,7 +520,7 @@ func TestToolCannotReachUngrantedTarget(t *testing.T) {
 	closed := ln.Addr().String()
 	ln.Close()
 	cfg := &config.Config{
-		AllowWritesInProfiles: true,
+		AllowWrites: true,
 		Targets: []config.Target{
 			{Name: "granted", Description: "x", Address: closed, Namespace: "a"},
 			{Name: "ungranted", Description: "x", Address: closed, Namespace: "b"},

@@ -16,7 +16,7 @@ auth:
   required_scopes: [temporal.read]
 
 # Lets a profile with its own allow_writes give start_workflow.
-allow_writes_in_profiles: true
+allow_writes: true
 
 authorization:
   profiles:

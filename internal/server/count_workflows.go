@@ -33,7 +33,7 @@ type countGroup struct {
 }
 
 func countWorkflows(cfg *config.Config, clients *temporal.Clients) mcp.ToolHandlerFor[countWorkflowsInput, envelope[workflowCount]] {
-	return func(ctx context.Context, _ *mcp.CallToolRequest, in countWorkflowsInput) (*mcp.CallToolResult, envelope[workflowCount], error) {
+	return func(ctx context.Context, req *mcp.CallToolRequest, in countWorkflowsInput) (*mcp.CallToolResult, envelope[workflowCount], error) {
 		t, err := lookupTarget(ctx, cfg, in.Target)
 		if err != nil {
 			return nil, envelope[workflowCount]{}, err
@@ -46,7 +46,7 @@ func countWorkflows(cfg *config.Config, clients *temporal.Clients) mcp.ToolHandl
 			return clients.Client(t.Name).WorkflowService().CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: t.Namespace, Query: query}, opts...)
 		})
 		if err != nil {
-			return nil, envelope[workflowCount]{}, queryError(err)
+			return nil, envelope[workflowCount]{}, queryError(err, cfg, req, t)
 		}
 		count := workflowCount{Count: resp.GetCount(), Groups: []countGroup{}}
 		for _, g := range resp.GetGroups() {

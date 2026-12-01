@@ -1731,33 +1731,60 @@ func TestToolsOnDevServer(t *testing.T) {
 			for id := length; id > 0; id-- {
 				all = append(all, id)
 			}
+			oldestFirst := slices.Sorted(slices.Values(all))
+			times := map[int64]time.Time{}
+			for _, e := range historyEvents(callTool(t, "get_workflow_history", map[string]any{"target": "dev", "workflow_id": "order-88231", "run_id": failed.GetRunID(), "limit": 100})) {
+				times[int64(e["event_id"].(float64))], _ = time.Parse(time.RFC3339Nano, e["event_time"].(string))
+			}
+			within := func(after, before int64, ids []int64) []int64 {
+				return slices.DeleteFunc(slices.Clone(ids), func(id int64) bool {
+					return times[id].Before(times[after]) || before != 0 && times[id].After(times[before])
+				})
+			}
 			tests := []struct {
 				order       string
 				eventTypes  []any
 				first, last int64
-				want        []int64
+				// The events whose event times bound time_range.
+				after, before int64
+				want          []int64
 			}{
-				{"newest_first", nil, 0, 0, all},
-				{"newest_first", nil, 2, 4, []int64{4, 3, 2}},
-				{"newest_first", nil, length + 10, 0, nil},
-				{"newest_first", nil, length - 2, 0, []int64{length, length - 1, length - 2}},
-				{"newest_first", nil, 0, 3, []int64{3, 2, 1}},
-				{"oldest_first", nil, length - 2, 0, []int64{length - 2, length - 1, length}},
-				{"oldest_first", nil, 0, 3, []int64{1, 2, 3}},
-				{"oldest_first", []any{"failures"}, 0, length - 1, []int64{failedID}},
-				{"oldest_first", []any{"failures"}, scheduledID, scheduledID, nil},
+				{"newest_first", nil, 0, 0, 0, 0, all},
+				{"newest_first", nil, 2, 4, 0, 0, []int64{4, 3, 2}},
+				{"newest_first", nil, length + 10, 0, 0, 0, nil},
+				{"newest_first", nil, length - 2, 0, 0, 0, []int64{length, length - 1, length - 2}},
+				{"newest_first", nil, 0, 3, 0, 0, []int64{3, 2, 1}},
+				{"oldest_first", nil, length - 2, 0, 0, 0, []int64{length - 2, length - 1, length}},
+				{"oldest_first", nil, 0, 3, 0, 0, []int64{1, 2, 3}},
+				{"oldest_first", []any{"failures"}, 0, length - 1, 0, 0, []int64{failedID}},
+				{"oldest_first", []any{"failures"}, scheduledID, scheduledID, 0, 0, nil},
+				{"oldest_first", nil, 0, 0, 5, scheduledID, within(5, scheduledID, oldestFirst)},
+				{"newest_first", nil, 0, 0, 5, scheduledID, within(5, scheduledID, all)},
+				{"newest_first", []any{"failures"}, 0, 0, 0, failedID, within(0, failedID, []int64{length, failedID})},
+				{"oldest_first", nil, 3, length - 1, 5, 0, within(5, 0, oldestFirst[2:length-1])},
 			}
+			// Bounds in an offset other than UTC must compare as the same instants.
+			offset := time.FixedZone("", -7*60*60)
 			for _, tt := range tests {
-				bounds := map[string]any{}
+				bounds, window := map[string]any{}, map[string]any{}
 				if tt.first != 0 {
 					bounds["first"] = tt.first
 				}
 				if tt.last != 0 {
 					bounds["last"] = tt.last
 				}
+				if tt.after != 0 {
+					window["after"] = times[tt.after].In(offset).Format(time.RFC3339Nano)
+				}
+				if tt.before != 0 {
+					window["before"] = times[tt.before].In(offset).Format(time.RFC3339Nano)
+				}
 				args := map[string]any{"target": "dev", "workflow_id": "order-88231", "run_id": failed.GetRunID(), "order": tt.order, "limit": 100}
 				if len(bounds) > 0 {
 					args["event_range"] = bounds
+				}
+				if len(window) > 0 {
+					args["time_range"] = window
 				}
 				if tt.eventTypes != nil {
 					args["event_types"] = tt.eventTypes
@@ -1768,7 +1795,7 @@ func TestToolsOnDevServer(t *testing.T) {
 					want = append(want, float64(id))
 				}
 				if got := ids(historyEvents(env)); !slices.Equal(got, want) || env["complete"] != true {
-					t.Errorf("%s %v first %d last %d: event IDs = %v, complete = %v; want %v, complete", tt.order, tt.eventTypes, tt.first, tt.last, got, env["complete"], want)
+					t.Errorf("%s %v first %d last %d, times of events %d to %d: event IDs = %v, complete = %v; want %v, complete", tt.order, tt.eventTypes, tt.first, tt.last, tt.after, tt.before, got, env["complete"], want)
 				}
 			}
 		})
@@ -1800,10 +1827,21 @@ func TestToolsOnDevServer(t *testing.T) {
 			}
 			events, calls := pageThrough(t, "get_workflow_history", map[string]any{"target": "dev", "workflow_id": "order-signaled", "event_types": []any{"WorkflowExecutionSignaled"}, "limit": 100})
 			if got := ids(events); !slices.Equal(got, want) {
-				t.Errorf("event IDs = %v, want %v", got, want)
+				t.Fatalf("event IDs = %v, want %v", got, want)
 			}
 			if calls[0] != 1+maxHistoryPages || len(calls) < 2 {
 				t.Errorf("temporal_calls = %v, want the run and %d pages for the first call, and more calls", calls, maxHistoryPages)
+			}
+			// Each signal is written as it arrives, so the window from the 10th signal's time to the 50th's holds just those signals.
+			window := map[string]any{"after": events[9]["event_time"], "before": events[49]["event_time"]}
+			oldestFirst := want[9:50]
+			newestFirst := slices.Clone(oldestFirst)
+			slices.Reverse(newestFirst)
+			for order, want := range map[string][]float64{"oldest_first": oldestFirst, "newest_first": newestFirst} {
+				events, calls := pageThrough(t, "get_workflow_history", map[string]any{"target": "dev", "workflow_id": "order-signaled", "time_range": window, "order": order, "limit": 100})
+				if got := ids(events); !slices.Equal(got, want) || len(calls) < 2 {
+					t.Errorf("%s: event IDs = %v over %d calls, want %v over at least 2", order, got, len(calls), want)
+				}
 			}
 		})
 
@@ -1838,6 +1876,7 @@ func TestToolsOnDevServer(t *testing.T) {
 		second := callTool(t, "get_workflow_history", first["next_call"].(map[string]any)["arguments"].(map[string]any))
 		secondContinuation := second["next_call"].(map[string]any)["arguments"].(map[string]any)["continuation"].(string)
 		damaged := secondContinuation[:len(secondContinuation)-4]
+		windowed := callTool(t, "get_workflow_history", map[string]any{"target": "dev", "workflow_id": "order-88231", "time_range": map[string]any{"before": "2999-01-01T00:00:00Z"}, "limit": 1})
 		search := callTool(t, "search_workflows", map[string]any{"target": "dev", "query": pagesQuery, "page_size": 2})
 		const invalid = "continuation is not one that get_workflow_history returned for these arguments; call get_workflow_history again without it"
 		errorTests := []struct {
@@ -1848,9 +1887,12 @@ func TestToolsOnDevServer(t *testing.T) {
 		}{
 			{"unknown event types", map[string]any{"event_types": []any{"Nope", "ActivityTaskFailed", "failure", "Unspecified"}}, "invalid_argument",
 				`these event_types are neither event types nor categories: "Nope", "failure", "Unspecified"; give event types as get_workflow_history returns them in event_type, such as ActivityTaskFailed, or the category failures`},
-			{"range that ends before it starts", map[string]any{"event_range": map[string]any{"first": 5, "last": 4}}, "invalid_argument", "event_range: last must not be less than first"},
+			{"event range that ends before it starts", map[string]any{"event_range": map[string]any{"first": 5, "last": 4}}, "invalid_argument", "event_range: last must not be less than first"},
+			{"time without an offset", map[string]any{"time_range": map[string]any{"after": "2026-01-02T15:04:05"}}, "invalid_argument", "time_range: after and before must be RFC 3339 timestamps, such as 2026-01-02T15:04:05Z"},
+			{"time range that ends before it starts", map[string]any{"time_range": map[string]any{"after": "2026-01-02T15:04:05Z", "before": "2026-01-02T16:04:04+01:00"}}, "invalid_argument", "time_range: before must not be earlier than after"},
 			{"continuation for another workflow", map[string]any{"workflow_id": "order-completed", "continuation": continuation}, "continuation_invalid", invalid},
 			{"continuation for another filter", map[string]any{"run_id": failed.GetRunID(), "event_types": []any{"failures"}, "continuation": continuation}, "continuation_invalid", invalid},
+			{"continuation for another time range", map[string]any{"time_range": map[string]any{"before": "2998-01-01T00:00:00Z"}, "continuation": windowed["next_call"].(map[string]any)["arguments"].(map[string]any)["continuation"]}, "continuation_invalid", invalid},
 			{"continuation from search_workflows", map[string]any{"continuation": search["next_call"].(map[string]any)["arguments"].(map[string]any)["continuation"]}, "continuation_invalid", invalid},
 			{"damaged page token", map[string]any{"continuation": damaged}, "continuation_invalid", invalid},
 			{"unknown workflow", map[string]any{"workflow_id": "order-0"}, "not_found", ""},

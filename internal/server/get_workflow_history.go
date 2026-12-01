@@ -39,6 +39,7 @@ type getWorkflowHistoryInput struct {
 	workflowRef
 	EventTypes   []string    `json:"event_types,omitempty" jsonschema:"the event types to return, named as in event_type (such as ActivityTaskFailed), or the category failures (every event type ending in Failed or TimedOut); every event type if omitted"`
 	EventRange   *eventRange `json:"event_range,omitempty" jsonschema:"the event IDs to return, inclusive"`
+	TimeRange    *timeRange  `json:"time_range,omitempty" jsonschema:"the event times to return, inclusive"`
 	Order        string      `json:"order,omitempty" jsonschema:"oldest_first or newest_first"`
 	Limit        int         `json:"limit,omitempty" jsonschema:"the most events to return"`
 	Continuation string      `json:"continuation,omitempty" jsonschema:"the continuation from the next_call of the previous call"`
@@ -47,6 +48,11 @@ type getWorkflowHistoryInput struct {
 type eventRange struct {
 	First int64 `json:"first,omitempty" jsonschema:"the lowest event ID to return, in either order; the run's first event if omitted"`
 	Last  int64 `json:"last,omitempty" jsonschema:"the highest event ID to return, in either order; the run's last event if omitted"`
+}
+
+type timeRange struct {
+	After  string `json:"after,omitempty" jsonschema:"the earliest event_time to return, as an RFC 3339 timestamp such as 2026-01-02T15:04:05Z; no earliest if omitted"`
+	Before string `json:"before,omitempty" jsonschema:"the latest event_time to return, as an RFC 3339 timestamp; no latest if omitted"`
 }
 
 type workflowHistory struct {
@@ -92,12 +98,24 @@ func getWorkflowHistory(cfg *config.Config, clients *temporal.Clients, payloads 
 		if r.Last != 0 && r.Last < r.First {
 			return nil, none, &toolError{Code: "invalid_argument", Message: "event_range: last must not be less than first"}
 		}
+		tr := timeRange{}
+		if in.TimeRange != nil {
+			tr = *in.TimeRange
+		}
+		from, fromErr := time.Parse(time.RFC3339, tr.After)
+		to, toErr := time.Parse(time.RFC3339, tr.Before)
+		if tr.After != "" && fromErr != nil || tr.Before != "" && toErr != nil {
+			return nil, none, &toolError{Code: "invalid_argument", Message: "time_range: after and before must be RFC 3339 timestamps, such as 2026-01-02T15:04:05Z"}
+		}
+		if tr.Before != "" && to.Before(from) {
+			return nil, none, &toolError{Code: "invalid_argument", Message: "time_range: before must not be earlier than after"}
+		}
 		svc := clients.Client(t.Name).WorkflowService()
 		runID, err := resolveRunID(ctx, t, svc, in.workflowRef)
 		if err != nil {
 			return nil, none, err
 		}
-		binding := []string{t.Name, in.WorkflowID, runID, in.Order, fmt.Sprint(slices.Sorted(maps.Keys(types))), strconv.FormatInt(r.First, 10), strconv.FormatInt(r.Last, 10)}
+		binding := []string{t.Name, in.WorkflowID, runID, in.Order, fmt.Sprint(slices.Sorted(maps.Keys(types))), strconv.FormatInt(r.First, 10), strconv.FormatInt(r.Last, 10), from.UTC().Format(time.RFC3339Nano), to.UTC().Format(time.RFC3339Nano)}
 		// A position is the ID of the last event returned, or 0 if none was, and then the token of the page to read. Every
 		// page skips events up to that ID: a newest_first read without a token starts again at the run's latest event.
 		var after int64
@@ -116,7 +134,7 @@ func getWorkflowHistory(cfg *config.Config, clients *temporal.Clients, payloads 
 		execution := &commonpb.WorkflowExecution{WorkflowId: in.WorkflowID, RunId: runID}
 		forward := in.Order != "newest_first"
 		pageSize := int32(in.Limit)
-		if len(types) > 0 || in.EventRange != nil {
+		if len(types) > 0 || in.EventRange != nil || in.TimeRange != nil {
 			// 0 asks for the server's largest page.
 			pageSize = 0
 		}
@@ -138,7 +156,8 @@ func getWorkflowHistory(cfg *config.Config, clients *temporal.Clients, payloads 
 				if after != 0 && !earlier(after, id) {
 					continue
 				}
-				if id >= r.First && (r.Last == 0 || id <= r.Last) && (len(types) == 0 || types[e.GetEventType()]) {
+				at := e.GetEventTime().AsTime()
+				if id >= r.First && (r.Last == 0 || id <= r.Last) && (len(types) == 0 || types[e.GetEventType()]) && !at.Before(from) && (tr.Before == "" || !at.After(to)) {
 					if len(out.Result.Events) == in.Limit {
 						more = true
 						break pages
@@ -180,6 +199,9 @@ func getWorkflowHistory(cfg *config.Config, clients *temporal.Clients, payloads 
 		}
 		if in.EventRange != nil {
 			args["event_range"] = in.EventRange
+		}
+		if in.TimeRange != nil {
+			args["time_range"] = in.TimeRange
 		}
 		out.NextCall = &nextCall{Name: "get_workflow_history", Arguments: args}
 		return nil, out, nil

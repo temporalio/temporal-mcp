@@ -309,7 +309,7 @@ func callServer[Resp any](ctx context.Context, t *config.Target, server string, 
 	}
 }
 
-const maxConcurrentCalls = 32
+const maxConcurrentCalls = 50
 
 var serverSeats seats
 

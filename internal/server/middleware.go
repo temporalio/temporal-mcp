@@ -70,7 +70,7 @@ func normalizeToolCalls(inputs map[string]*jsonschema.Schema) mcp.Middleware {
 			}
 			defer func() {
 				if r := recover(); r != nil {
-					res, err = errorResult(&toolError{Code: "internal", Message: "internal error", cause: fmt.Errorf("panic: %v\n%s", r, debug.Stack())}), nil
+					res, err = errorResult(panicError(r)), nil
 				}
 			}()
 			if len(call.Params.Arguments) > 0 {
@@ -221,4 +221,8 @@ func errorResult(err error) *mcp.CallToolResult {
 	var res mcp.CallToolResult
 	res.SetError(err)
 	return &res
+}
+
+func panicError(r any) *toolError {
+	return &toolError{Code: "internal", Message: "internal error", cause: fmt.Errorf("panic: %v\n%s", r, debug.Stack())}
 }

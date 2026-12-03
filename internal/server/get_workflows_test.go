@@ -20,7 +20,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -44,11 +47,13 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
 	"github.com/temporalio/temporal-mcp/internal/fixture"
+	"github.com/temporalio/temporal-mcp/internal/identity"
 	"github.com/temporalio/temporal-mcp/internal/payload"
 	mcptemporal "github.com/temporalio/temporal-mcp/internal/temporal"
 )
@@ -112,6 +117,140 @@ func TestDescribedRunRejectsUndecodableSearchAttribute(t *testing.T) {
 	if !errors.As(err, &got) || got.Code != "temporal_unavailable" {
 		t.Errorf("err = %v, want a temporal_unavailable tool error", err)
 	}
+}
+
+func TestReadsShareTheServersSeatsAndFailWithTheFirstErrorInOrder(t *testing.T) {
+	ln := listen(t)
+	cfg := &config.Config{Targets: []config.Target{
+		{Name: "fake", Description: "x", Address: ln.Addr().String(), Namespace: "default"},
+		{Name: "other", Description: "x", Address: ln.Addr().String(), Namespace: "default"},
+	}}
+	clients, err := mcptemporal.NewClients(cfg, "http", "test", "0", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records bytes.Buffer
+	session := serveTools(t, cfg, clients, &records)
+	var arrived atomic.Int32
+	full, cancelled, saturated := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	serve(t, ln, fakeWorkflowService{}, grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		// The first maxConcurrentCalls calls are the first tool call's, and the next maxConcurrentCalls fill the seats again.
+		switch arrived.Add(1) {
+		case maxConcurrentCalls:
+			close(full)
+		case 2 * maxConcurrentCalls:
+			serverSeats.mu.Lock()
+			if serverSeats.used != maxConcurrentCalls {
+				t.Errorf("%d calls at once hold %d seats, want every seat", maxConcurrentCalls, serverSeats.used)
+			}
+			serverSeats.mu.Unlock()
+			close(saturated)
+		}
+		r, _ := req.(*workflowservice.DescribeWorkflowExecutionRequest)
+		switch id := r.GetExecution().GetWorkflowId(); id {
+		case "slow":
+			select {
+			case <-cancelled:
+			case <-ctx.Done():
+			}
+			return nil, errors.New(id)
+		case "fails":
+			select {
+			case <-full:
+			case <-ctx.Done():
+			}
+			return nil, errors.New(id)
+		case "hangs":
+			<-ctx.Done()
+			once.Do(func() { close(cancelled) })
+			return nil, ctx.Err()
+		}
+		select {
+		case <-saturated:
+		case <-ctx.Done():
+		}
+		return handler(ctx, req)
+	}))
+	workflows := []any{map[string]any{"workflow_id": "slow"}, map[string]any{"workflow_id": "fails"}}
+	for range maxConcurrentCalls - 2 {
+		workflows = append(workflows, map[string]any{"workflow_id": "hangs"})
+	}
+	res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_workflows", Arguments: map[string]any{"target": "fake", "workflows": workflows}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := errorContent(t, res), map[string]any{"code": "temporal_unavailable", "message": "workflows[0]: slow", "retryable": false}; !reflect.DeepEqual(got, want) {
+		t.Errorf("error = %#v, want %#v", got, want)
+	}
+	var rec map[string]any
+	if err := json.Unmarshal(records.Bytes(), &rec); err != nil || rec["temporal_calls"] != float64(maxConcurrentCalls) {
+		t.Errorf("audit record %s, want temporal_calls %d", records.Bytes(), maxConcurrentCalls)
+	}
+
+	// Two tools on two targets, each reading fewer items than the server has seats, fill them together.
+	var wg sync.WaitGroup
+	for _, call := range []*mcp.CallToolParams{
+		{Name: "get_workflows", Arguments: map[string]any{"target": "fake", "workflows": slices.Repeat([]any{map[string]any{"workflow_id": "w"}}, maxListItems/2)}},
+		{Name: "get_task_queues", Arguments: map[string]any{"target": "other", "task_queues": slices.Repeat([]any{"q"}, maxListItems/2)}},
+	} {
+		wg.Go(func() { session.CallTool(t.Context(), call) })
+	}
+	wg.Wait()
+	select {
+	case <-saturated:
+	default:
+		t.Errorf("get_workflows and get_task_queues never had %d reads at once", maxConcurrentCalls)
+	}
+}
+
+func TestSeatsGoFirstToTheWaitingCallerThatHoldsTheFewest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var s seats
+		caller := func(sub string) context.Context {
+			return identity.WithCaller(t.Context(), &identity.Caller{Issuer: "https://idp.example", Subject: sub})
+		}
+		alice, bob := caller("alice"), caller("bob")
+		var releases []func()
+		for range maxConcurrentCalls {
+			release, _ := s.take(alice)
+			releases = append(releases, release)
+		}
+		taking := func(ctx context.Context) chan error {
+			taken := make(chan error, 1)
+			go func() {
+				_, err := s.take(ctx)
+				taken <- err
+			}()
+			synctest.Wait()
+			return taken
+		}
+		cancelled, cancel := context.WithCancel(alice)
+		alice1, alice2, bob1 := taking(cancelled), taking(alice), taking(bob)
+		if len(alice1)+len(alice2)+len(bob1) != 0 {
+			t.Fatalf("a call took a seat beyond the %d taken", maxConcurrentCalls)
+		}
+		releases[0]()
+		synctest.Wait()
+		if len(alice1)+len(alice2) != 0 || len(bob1) != 1 || <-bob1 != nil {
+			t.Errorf("a freed seat went to alice's waiting calls, want bob's")
+		}
+		cancel()
+		synctest.Wait()
+		releases[1]()
+		synctest.Wait()
+		if len(alice1) != 1 || <-alice1 == nil || len(alice2) != 1 || <-alice2 != nil {
+			t.Errorf("a freed seat went to alice's cancelled call, want her next")
+		}
+		late, cancelLate := context.WithCancel(alice)
+		alice3, alice4 := taking(late), taking(alice)
+		cancelLate()
+		releases[2]()
+		synctest.Wait()
+		if len(alice3) != 1 || <-alice3 == nil || len(alice4) != 1 || <-alice4 != nil {
+			t.Errorf("a seat freed as alice's call was cancelled went to that call, want her next")
+		}
+	})
 }
 
 func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
@@ -1226,9 +1365,8 @@ func TestToolsOnDevServer(t *testing.T) {
 		}{
 			{"unknown target", map[string]any{"target": "nope", "workflows": []any{found}}, "not_found", `unknown target "nope"`, false, 0},
 			{"array arguments", []any{"dev", "order-88231"}, "invalid_argument", "", false, 0},
-			// A server error stops the reading at the first workflow, so temporal_calls counts only that call's attempts.
-			{"unknown namespace", map[string]any{"target": "misconfigured", "workflows": []any{found, found}}, "temporal_unavailable", "workflows[0]: Namespace nosuchns is not found.", false, 1},
-			{"unreachable target", map[string]any{"target": "down", "workflows": []any{found, found}}, "temporal_unavailable", "workflows[0]: could not connect to the Temporal server", true, float64(1 + len(retryDelays))},
+			{"unknown namespace", map[string]any{"target": "misconfigured", "workflows": []any{found}}, "temporal_unavailable", "workflows[0]: Namespace nosuchns is not found.", false, 1},
+			{"unreachable target", map[string]any{"target": "down", "workflows": []any{found}}, "temporal_unavailable", "workflows[0]: could not connect to the Temporal server", true, float64(1 + len(retryDelays))},
 		}
 		for _, tt := range errorTests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -1909,10 +2047,10 @@ func TestToolsOnDevServer(t *testing.T) {
 
 		t.Run("unreachable target", func(t *testing.T) {
 			records.Reset()
-			if got := callToolError(t, "get_task_queues", map[string]any{"target": "down", "task_queues": []any{fixture.TaskQueue, fixture.TaskQueue}}); got["code"] != "temporal_unavailable" || got["retryable"] != true || got["message"] != "task_queues[0]: could not connect to the Temporal server" {
+			if got := callToolError(t, "get_task_queues", map[string]any{"target": "down", "task_queues": []any{fixture.TaskQueue}}); got["code"] != "temporal_unavailable" || got["retryable"] != true || got["message"] != "task_queues[0]: could not connect to the Temporal server" {
 				t.Errorf("error = %#v, want a retryable temporal_unavailable error naming task_queues[0]", got)
 			}
-			// Reading stops at the first task queue's first type, so temporal_calls counts only that call's attempts.
+			// Reading stops at the task queue's first type, so temporal_calls counts only that call's attempts.
 			if calls := temporalCalls(t); calls != float64(1+len(retryDelays)) {
 				t.Errorf("temporal_calls = %v, want %d", calls, 1+len(retryDelays))
 			}

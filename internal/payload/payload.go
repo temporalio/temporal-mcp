@@ -4,9 +4,10 @@
 // target's payload_handling says how a response shows them: omitted, passed through
 // as stored, or decoded by the target's codec server.
 //
-// A tool adds each payload of a response to one Batch, which returns the Field that
-// stands for the payload in the response, and then renders the Batch once, which
-// fills in every Field with at most one codec request.
+// A tool adds each payload of a response to a Batch, which returns the Field that
+// stands for the payload in the response. It then renders all of the response's
+// payloads at once, joining them into one Batch with Append if it added them to
+// several, so that every Field is filled in with at most one codec request.
 package payload
 
 import (
@@ -122,7 +123,7 @@ func (r *Renderer) Encode(ctx context.Context, target string, values []json.RawM
 	return encoded, nil
 }
 
-// A Batch holds the payloads of one tool response, so that they are rendered together.
+// A Batch holds the payloads of one tool response, or of part of one, so that they are rendered together.
 type Batch struct {
 	r        *Renderer
 	target   *target
@@ -154,6 +155,12 @@ func (b *Batch) AddAll(ps *commonpb.Payloads) []*Field {
 		fields = append(fields, b.Add(p))
 	}
 	return fields
+}
+
+// Append adds o's payloads to b, so that rendering b fills in the Fields o returned for them.
+func (b *Batch) Append(o *Batch) {
+	b.fields = append(b.fields, o.fields...)
+	b.payloads = append(b.payloads, o.payloads...)
 }
 
 // Render fills in the Field of each payload in b as the target's payload_handling

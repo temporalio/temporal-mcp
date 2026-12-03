@@ -8,7 +8,9 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -26,6 +28,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
+	"github.com/temporalio/temporal-mcp/internal/identity"
 	"github.com/temporalio/temporal-mcp/internal/payload"
 	"github.com/temporalio/temporal-mcp/internal/temporal"
 )
@@ -218,15 +221,20 @@ func getWorkflows(cfg *config.Config, clients *temporal.Clients, payloads *paylo
 			return nil, none, err
 		}
 		svc := clients.Client(t.Name).WorkflowService()
+		entries := make([]workflowEntry, len(in.Workflows))
+		batches := make([]*payload.Batch, len(in.Workflows))
+		if err := inParallel(ctx, len(in.Workflows), func(ctx context.Context, i int) (err error) {
+			batches[i] = payloads.Batch(t.Name)
+			entries[i] = workflowEntry{workflowRef: in.Workflows[i]}
+			entries[i].Run, err = readRun(ctx, t, svc, in.Workflows[i], batches[i])
+			entries[i].Error, err = itemError(err, "workflows", i)
+			return err
+		}); err != nil {
+			return nil, none, err
+		}
 		batch := payloads.Batch(t.Name)
-		entries := []workflowEntry{}
-		for i, w := range in.Workflows {
-			e := workflowEntry{workflowRef: w}
-			e.Run, err = readRun(ctx, t, svc, w, batch)
-			if e.Error, err = itemError(err, "workflows", i); err != nil {
-				return nil, none, err
-			}
-			entries = append(entries, e)
+		for _, b := range batches {
+			batch.Append(b)
 		}
 		if err := batch.Render(ctx); err != nil {
 			return nil, none, err
@@ -274,8 +282,14 @@ func callTemporal[Resp any](ctx context.Context, t *config.Target, rpc func(cont
 	return callServer(ctx, t, temporalServer, rpc)
 }
 
-// callServer calls server for target t, retrying a few times while server is unavailable, all within the timeout of a Temporal call, and returns its failure as a tool error that names server.
+// callServer waits for one of the maxConcurrentCalls seats that all callers and targets share, then, within the timeout of a Temporal call, calls server for target t, retrying a few times while server is unavailable, and returns its failure as a tool error that names server.
 func callServer[Resp any](ctx context.Context, t *config.Target, server string, rpc func(context.Context, ...grpc.CallOption) (Resp, error)) (Resp, error) {
+	release, err := serverSeats.take(ctx)
+	if err != nil {
+		var none Resp
+		return none, temporalError(err, t, &peer.Peer{}, server)
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
@@ -293,6 +307,107 @@ func callServer[Resp any](ctx context.Context, t *config.Target, server string, 
 		}
 		return resp, temporalError(err, t, &p, server)
 	}
+}
+
+const maxConcurrentCalls = 50
+
+var serverSeats seats
+
+type seats struct {
+	mu      sync.Mutex
+	used    int
+	held    map[callerID]int
+	waiting []*seatWaiter
+}
+
+type seatWaiter struct {
+	caller callerID
+	ready  chan struct{}
+}
+
+type callerID struct{ issuer, subject string }
+
+func (s *seats) take(ctx context.Context) (func(), error) {
+	w := &seatWaiter{ready: make(chan struct{})}
+	if c := identity.CallerFrom(ctx); c != nil {
+		w.caller = callerID{c.Issuer, c.Subject}
+	}
+	s.mu.Lock()
+	s.waiting = append(s.waiting, w)
+	s.grant()
+	s.mu.Unlock()
+	select {
+	case <-w.ready:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i := slices.Index(s.waiting, w); i >= 0 {
+		s.waiting = slices.Delete(s.waiting, i, i+1)
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		s.release(w.caller)
+		return nil, err
+	}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.release(w.caller)
+	}, nil
+}
+
+func (s *seats) release(caller callerID) {
+	if s.held[caller]--; s.held[caller] == 0 {
+		delete(s.held, caller)
+	}
+	s.used--
+	s.grant()
+}
+
+func (s *seats) grant() {
+	for s.used < maxConcurrentCalls && len(s.waiting) > 0 {
+		next := 0
+		for i, w := range s.waiting {
+			if s.held[w.caller] < s.held[s.waiting[next].caller] {
+				next = i
+			}
+		}
+		w := s.waiting[next]
+		s.waiting = slices.Delete(s.waiting, next, next+1)
+		if s.held == nil {
+			s.held = map[callerID]int{}
+		}
+		s.held[w.caller]++
+		s.used++
+		close(w.ready)
+	}
+}
+
+func inParallel(ctx context.Context, n int, f func(ctx context.Context, i int) error) error {
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	prev, stop := context.WithCancel(ctx)
+	defer stop()
+	for i := range n {
+		// Each call's context descends from the one before, so a call that fails cancels only the calls after it.
+		ctx, cancel := context.WithCancel(prev)
+		prev = ctx
+		wg.Go(func() {
+			// The middleware does not recover panics on this goroutine, so a panic fails the call here instead of ending the process.
+			defer func() {
+				if r := recover(); r != nil {
+					errs[i] = panicError(r)
+				}
+				if errs[i] != nil {
+					cancel()
+				}
+			}()
+			errs[i] = f(ctx, i)
+		})
+	}
+	wg.Wait()
+	return cmp.Or(errs...)
 }
 
 func describedRun(desc *workflowservice.DescribeWorkflowExecutionResponse, batch *payload.Batch) (workflowRun, error) {

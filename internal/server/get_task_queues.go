@@ -77,16 +77,16 @@ func getTaskQueues(cfg *config.Config, clients *temporal.Clients) mcp.ToolHandle
 			return nil, none, err
 		}
 		svc := clients.Client(t.Name).WorkflowService()
-		out := envelope[[]taskQueue]{Target: &t.Name, Result: []taskQueue{}, Complete: true}
-		for i, name := range in.TaskQueues {
-			q, cut, err := readTaskQueue(ctx, t, svc, name, in.Types)
-			if q.Error, err = itemError(err, "task_queues", i); err != nil {
-				return nil, none, err
-			}
-			out.Result = append(out.Result, q)
-			out.Complete = out.Complete && !cut
+		queues := make([]taskQueue, len(in.TaskQueues))
+		cuts := make([]bool, len(in.TaskQueues))
+		if err := inParallel(ctx, len(in.TaskQueues), func(ctx context.Context, i int) (err error) {
+			queues[i], cuts[i], err = readTaskQueue(ctx, t, svc, in.TaskQueues[i], in.Types)
+			queues[i].Error, err = itemError(err, "task_queues", i)
+			return err
+		}); err != nil {
+			return nil, none, err
 		}
-		return nil, out, nil
+		return nil, envelope[[]taskQueue]{Target: &t.Name, Result: queues, Complete: !slices.Contains(cuts, true)}, nil
 	}
 }
 

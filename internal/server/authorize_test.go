@@ -30,6 +30,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
 	"github.com/temporalio/temporal-mcp/internal/temporal"
@@ -70,7 +71,7 @@ func TestAuthorization(t *testing.T) {
 	ln.Close()
 	staging := listen(t)
 	gs := grpc.NewServer()
-	workflowservice.RegisterWorkflowServiceServer(gs, fakeWorkflowService{})
+	workflowservice.RegisterWorkflowServiceServer(gs, invalidQueryService{})
 	operatorservice.RegisterOperatorServiceServer(gs, fakeOperatorService{})
 	go gs.Serve(staging)
 	t.Cleanup(gs.Stop)
@@ -91,7 +92,7 @@ authorization:
     oncall: {tools: [list_available_targets, check_connection], targets: [payments-prod]}
     dev: {tools: [list_available_targets, get_workflows, search_workflows, count_workflows, list_search_attributes], targets: [payments-staging]}
     orders: {tools: [get_workflows], targets: [orders-prod]}
-    search: {tools: [search_workflows], targets: [payments-staging]}
+    search: {tools: [search_workflows, count_workflows], targets: [payments-staging]}
     all: {targets: [payments-staging], allow_writes: true}
     no-history: {tools_deny: [get_workflow_history], targets: [payments-staging]}
   rules:
@@ -296,13 +297,20 @@ authorization:
 		notFound(t, session, "list_search_attributes", map[string]any{"target": "payments-prod"})
 	})
 
-	t.Run("unknown field", func(t *testing.T) {
+	t.Run("unknown search attribute", func(t *testing.T) {
 		for role, mayList := range map[string]bool{"Temporal.Dev": true, "Temporal.Search": false} {
 			session := connectAs(t, sign(map[string]any{"https://acme.example/roles": []any{role}}))
 			res, _ := call(t, session, "search_workflows", map[string]any{"target": "payments-staging", "fields": []any{"status", "customerId"}})
 			got := errorContent(t, res)
 			if msg, _ := got["message"].(string); got["code"] != "invalid_argument" || !strings.Contains(msg, `"status", "customerId"`) || strings.Contains(msg, "list_search_attributes") != mayList {
 				t.Errorf("%s: error = %#v, want invalid_argument naming status and customerId, pointing to list_search_attributes: %v", role, got, mayList)
+			}
+			for _, tool := range []string{"search_workflows", "count_workflows"} {
+				res, _ := call(t, session, tool, map[string]any{"target": "payments-staging", "query": "NoSuchAttribute = 'x'"})
+				got := errorContent(t, res)
+				if msg, _ := got["message"].(string); got["code"] != "invalid_query" || strings.Contains(msg, "list_search_attributes") != mayList {
+					t.Errorf("%s: %s error = %#v, want invalid_query pointing to list_search_attributes: %v", role, tool, got, mayList)
+				}
 			}
 		}
 	})
@@ -443,6 +451,17 @@ type fakeOperatorService struct {
 
 func (fakeOperatorService) ListSearchAttributes(context.Context, *operatorservice.ListSearchAttributesRequest) (*operatorservice.ListSearchAttributesResponse, error) {
 	return &operatorservice.ListSearchAttributesResponse{CustomAttributes: map[string]enums.IndexedValueType{"CustomerId": enums.INDEXED_VALUE_TYPE_KEYWORD}}, nil
+}
+
+// invalidQueryService rejects every Visibility query, as Temporal rejects one that names an unknown search attribute.
+type invalidQueryService struct{ fakeWorkflowService }
+
+func (invalidQueryService) ListWorkflowExecutions(context.Context, *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+	return nil, status.Error(codes.InvalidArgument, "invalid query")
+}
+
+func (invalidQueryService) CountWorkflowExecutions(context.Context, *workflowservice.CountWorkflowExecutionsRequest) (*workflowservice.CountWorkflowExecutionsResponse, error) {
+	return nil, status.Error(codes.InvalidArgument, "invalid query")
 }
 
 func TestNoAuthRequiresAllowWrites(t *testing.T) {

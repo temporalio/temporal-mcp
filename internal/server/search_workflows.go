@@ -118,7 +118,7 @@ func searchWorkflows(cfg *config.Config, clients *temporal.Clients, names *searc
 			if in.Continuation != "" {
 				return nil, envelope[workflowSearch]{}, continuationError(err, "search_workflows")
 			}
-			return nil, envelope[workflowSearch]{}, queryError(err)
+			return nil, envelope[workflowSearch]{}, queryError(err, cfg, req, t)
 		}
 		out := envelope[workflowSearch]{Target: &t.Name, Result: workflowSearch{Workflows: []map[string]any{}}, Complete: len(resp.GetNextPageToken()) == 0}
 		for _, info := range resp.GetExecutions() {
@@ -173,12 +173,15 @@ func checkFields(ctx context.Context, req *mcp.CallToolRequest, cfg *config.Conf
 		return nil
 	}
 	msg := fmt.Sprintf("these fields are not search attributes on target %s: %s", t.Name, strings.Join(bad, ", "))
+	return &toolError{Code: "invalid_argument", Message: msg + searchAttributesHint(cfg, req, t, "; fix or remove them")}
+}
+
+// searchAttributesHint returns a pointer to list_search_attributes if the caller of req may use it on t, and otherwise fallback.
+func searchAttributesHint(cfg *config.Config, req mcp.Request, t *config.Target, fallback string) string {
 	if mayUse(cfg, req, "list_search_attributes", t.Name) {
-		msg += "; call list_search_attributes for the target's search attributes"
-	} else {
-		msg += "; fix or remove them"
+		return "; call list_search_attributes for the target's search attributes"
 	}
-	return &toolError{Code: "invalid_argument", Message: msg}
+	return fallback
 }
 
 func workflowRow(info *workflowpb.WorkflowExecutionInfo, fields []string) (map[string]any, error) {
@@ -200,10 +203,12 @@ func workflowRow(info *workflowpb.WorkflowExecutionInfo, fields []string) (map[s
 	return row, nil
 }
 
-// queryError reports an invalid argument, which the Temporal server gives for a query it cannot run, as invalid_query.
-func queryError(err error) error {
+// queryError reports an invalid argument, which the Temporal server gives for a query it cannot run, as invalid_query,
+// pointing to list_search_attributes if the caller of req may use it on t.
+func queryError(err error, cfg *config.Config, req mcp.Request, t *config.Target) error {
 	if te := (*toolError)(nil); errors.As(err, &te) && te.Code == "invalid_argument" {
 		te.Code = "invalid_query"
+		te.Message += searchAttributesHint(cfg, req, t, "")
 	}
 	return err
 }

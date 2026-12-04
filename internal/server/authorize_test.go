@@ -5,7 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -14,13 +17,19 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc/oidctest"
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.temporal.io/api/common/v1"
@@ -28,22 +37,30 @@ import (
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/cloud-sdk/api/cloudservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
 	"github.com/temporalio/temporal-mcp/internal/temporal"
 )
 
-func newTestIssuer(t *testing.T) (string, func(claims map[string]any) string) {
+func newTestIssuer(t *testing.T, token http.HandlerFunc) (string, func(claims map[string]any) string) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
 	idp := &oidctest.Server{PublicKeys: []oidctest.PublicKey{{PublicKey: &key.PublicKey, KeyID: "k1", Algorithm: "RS256"}}}
-	srv := httptest.NewUnstartedServer(idp)
+	mux := http.NewServeMux()
+	mux.Handle("/", idp)
+	if token != nil {
+		mux.Handle("/token", token)
+	}
+	srv := httptest.NewUnstartedServer(mux)
 	idp.SetIssuer("http://" + srv.Listener.Addr().String())
 	srv.Start()
 	t.Cleanup(srv.Close)
@@ -62,7 +79,7 @@ func newTestIssuer(t *testing.T) (string, func(claims map[string]any) string) {
 }
 
 func TestAuthorization(t *testing.T) {
-	idp, sign := newTestIssuer(t)
+	idp, sign := newTestIssuer(t, nil)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -531,7 +548,7 @@ func TestNewServerRequiresAuthorizationWithAuth(t *testing.T) {
 }
 
 func TestToolCannotReachUngrantedTarget(t *testing.T) {
-	idp, sign := newTestIssuer(t)
+	idp, sign := newTestIssuer(t, nil)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -613,6 +630,221 @@ func TestToolsListFailsClosedOnUnexpectedResult(t *testing.T) {
 		var wire *jsonrpc.Error
 		if res != nil || !errors.As(err, &wire) || wire.Code != jsonrpc.CodeInternalError {
 			t.Errorf("tools/list with next returning %#v = %#v, %v; want no result and an internal error", result, res, err)
+		}
+	}
+}
+
+func TestTokenExchange(t *testing.T) {
+	clientKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(clientKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "client.key")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu                              sync.Mutex
+		exchanges                       int
+		issuer, alice, bob, carol, dave string
+	)
+	issuer, sign := newTestIssuer(t, func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		form := maps.Clone(r.PostForm)
+		subject, assertion := form.Get("subject_token"), form.Get("client_assertion")
+		delete(form, "subject_token")
+		delete(form, "client_assertion")
+		if want := (url.Values{
+			"grant_type":            {"urn:ietf:params:oauth:grant-type:token-exchange"},
+			"subject_token_type":    {"urn:ietf:params:oauth:token-type:access_token"},
+			"requested_token_type":  {"urn:ietf:params:oauth:token-type:access_token"},
+			"audience":              {"temporal"},
+			"client_id":             {"temporal-mcp"},
+			"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+		}); !reflect.DeepEqual(form, want) {
+			t.Errorf("token request form = %v, want %v", form, want)
+		}
+		var claims jwt.Claims
+		var aud struct {
+			Aud any `json:"aud"`
+		}
+		tok, err := jwt.ParseSigned(assertion, []jose.SignatureAlgorithm{jose.RS256})
+		if err == nil {
+			err = tok.Claims(&clientKey.PublicKey, &claims, &aud)
+		}
+		if err == nil {
+			err = claims.Validate(jwt.Expected{Issuer: "temporal-mcp", Subject: "temporal-mcp", Time: time.Now()})
+		}
+		if err != nil || aud.Aud != issuer || claims.ID == "" || claims.IssuedAt == nil || claims.Expiry == nil || claims.Expiry.Time().After(claims.IssuedAt.Time().Add(5*time.Minute)) {
+			t.Errorf("client assertion claims = %+v, aud %v, err %v; want the client's, for the issuer alone, lasting at most 5 minutes", claims, aud.Aud, err)
+		}
+		mu.Lock()
+		exchanges++
+		n := exchanges
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch subject {
+		case alice:
+			fmt.Fprintf(w, `{"access_token":"temporal-token-%d","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`, n)
+		case bob:
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"invalid_grant","error_description":"user is not a member of the Temporal account","detail":"raw-body-marker"}`)
+		case carol:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case dave:
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			t.Errorf("subject_token = %q, want alice's, bob's, carol's or dave's access token", subject)
+		}
+	})
+	alice, bob, carol, dave = sign(map[string]any{}), sign(map[string]any{"email": "bob@acme.example"}), sign(map[string]any{"email": "carol@acme.example"}), sign(map[string]any{"email": "dave@acme.example"})
+
+	cert, certPEM, keyPEM := newCertificate(t, "self-hosted")
+	serverCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rpcs []string
+	selfHosted := listen(t)
+	serve(t, selfHosted, fakeWorkflowService{}, grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{serverCert}})),
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			md, _ := metadata.FromIncomingContext(ctx)
+			mu.Lock()
+			rpcs = append(rpcs, strings.Join(md.Get("authorization"), ",")+" "+strings.Join(md.Get("client-version"), ","))
+			mu.Unlock()
+			return handler(ctx, req)
+		}))
+	cloud := &fakeCloudService{}
+	cloudOps := listen(t)
+	gs := grpc.NewServer()
+	cloudservice.RegisterCloudServiceServer(gs, cloud)
+	go gs.Serve(cloudOps)
+	t.Cleanup(gs.Stop)
+
+	cfg, err := config.Parse(fmt.Appendf(nil, `listen: 127.0.0.1:0
+allow_writes: true
+targets:
+  - {name: cloud, description: x, address: us-east-1.aws.api.temporal.io:7233, namespace: orders.acct1}
+  - name: self-hosted
+    description: x
+    address: %q
+    tls_server_name: 127.0.0.1
+    namespace: default
+    workflows: [{type: OrderBackfillWorkflow, task_queue: orders}]
+auth:
+  resource: https://mcp.example.com/mcp
+  issuer: %q
+  audience: operator
+  required_scopes: [temporal.read]
+  token_exchange:
+    client_id: temporal-mcp
+    private_key: {file: %q}
+    audience: temporal
+`, selfHosted.Addr(), issuer, keyPath), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, err := os.Create(filepath.Join(dir, "error.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { logs.Close() })
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	clients, err := temporal.NewClients(cfg, "http", "test", "0", logger, temporal.WithRootCAs(pool), temporal.WithPlaintextCloudOpsAPI(cloudOps.Addr().String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(t.Context(), t.Context(), "temporal", "0", cfg, clients, newRenderer(t, cfg, logger), io.Discard, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewMux(s.Server, cfg, logger))
+	t.Cleanup(srv.Close)
+	connectAs := func(token string) *mcp.ClientSession {
+		session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", HTTPClient: &http.Client{Transport: bearer(token)}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { session.Close() })
+		return session
+	}
+	call := func(session *mcp.ClientSession, name, target string) *mcp.CallToolResult {
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{"target": target}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	session := connectAs(alice)
+	list, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tools []string
+	for _, tool := range list.Tools {
+		tools = append(tools, tool.Name)
+	}
+	if want := slices.Sorted(slices.Values(s.tools)); !reflect.DeepEqual(slices.Sorted(slices.Values(tools)), want) {
+		t.Errorf("tools = %v, want every tool %v", tools, want)
+	}
+	if res := call(session, "list_startable_workflows", "self-hosted"); !strings.Contains(res.Content[0].(*mcp.TextContent).Text, `"type":"OrderBackfillWorkflow"`) {
+		t.Errorf("list_startable_workflows = %s, want the target's workflow", res.Content[0].(*mcp.TextContent).Text)
+	}
+	if res := call(session, "check_connection", "self-hosted"); res.IsError {
+		t.Fatalf("check_connection: %s", res.Content[0].(*mcp.TextContent).Text)
+	}
+	call(session, "list_search_attributes", "cloud")
+	clientVersion := "0 (transport=http; sso=true; issuer=127.0.0.1; credential=token_exchange)"
+	mu.Lock()
+	if want := []string{"Bearer temporal-token-1 " + clientVersion, "Bearer temporal-token-1 " + clientVersion}; !reflect.DeepEqual(rpcs, want) {
+		t.Errorf("self-hosted calls = %q, want %q", rpcs, want)
+	}
+	mu.Unlock()
+	cloud.mu.Lock()
+	if want := []string{"orders.acct1 Bearer temporal-token-1 list_search_attributes"}; !reflect.DeepEqual(cloud.calls, want) {
+		t.Errorf("Cloud Ops calls = %q, want %q", cloud.calls, want)
+	}
+	cloud.mu.Unlock()
+
+	for _, c := range []struct {
+		caller, tool, target, code string
+		retryable                  bool
+	}{
+		{bob, "count_workflows", "self-hosted", "permission_denied", false},
+		{bob, "list_search_attributes", "cloud", "permission_denied", false},
+		{carol, "count_workflows", "self-hosted", "temporal_unavailable", true},
+		{carol, "list_search_attributes", "cloud", "temporal_unavailable", true},
+		{dave, "count_workflows", "self-hosted", "rate_limited", true},
+	} {
+		res := call(connectAs(c.caller), c.tool, c.target)
+		if got, want := errorContent(t, res), map[string]any{"code": c.code, "message": "your access token could not be exchanged for a Temporal token; the cause is in this server's log", "retryable": c.retryable}; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s on %s for a caller whose exchange fails = %v, want %v", c.tool, c.target, got, want)
+		}
+	}
+	mu.Lock()
+	cloud.mu.Lock()
+	if want := 1 + 3 + 2*(1+len(retryDelays)); len(rpcs) != 2 || len(cloud.calls) != 1 || exchanges != want {
+		t.Errorf("after the failed exchanges: %d self-hosted calls, %d Cloud Ops calls and %d exchanges, want 2, 1 and %d", len(rpcs), len(cloud.calls), exchanges, want)
+	}
+	cloud.mu.Unlock()
+	mu.Unlock()
+	log, err := os.ReadFile(logs.Name())
+	if err != nil || !strings.Contains(string(log), "invalid_grant") {
+		t.Errorf("error log %q, %v; want the provider's error", log, err)
+	}
+	for _, secret := range []string{"eyJ", "temporal-token-", "raw-body-marker", "PRIVATE KEY"} {
+		if strings.Contains(string(log), secret) {
+			t.Errorf("error log %q contains %q", log, secret)
 		}
 	}
 }

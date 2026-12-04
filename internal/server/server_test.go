@@ -270,7 +270,7 @@ func TestToolErrorHasResultType(t *testing.T) {
 }
 
 func TestNewMux(t *testing.T) {
-	issuerURL, sign := newTestIssuer(t)
+	issuerURL, sign := newTestIssuer(t, nil)
 	token := sign(map[string]any{})
 	claims, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
 	if err != nil {
@@ -351,7 +351,7 @@ func TestNewMux(t *testing.T) {
 	if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "whoami"}); err != nil {
 		t.Fatal(err)
 	}
-	want := &identity.Caller{Issuer: issuerURL, Subject: "alice"}
+	want := &identity.Caller{Issuer: issuerURL, Subject: "alice", AccessToken: token}
 	if err := json.Unmarshal(claims, &want.Claims); err != nil {
 		t.Fatal(err)
 	}

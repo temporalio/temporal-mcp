@@ -3,8 +3,11 @@ package config
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -41,7 +44,8 @@ type Config struct {
 	Codecs map[string]Codec `yaml:"codecs"`
 	// Auth, when set, requires every MCP request to carry a valid access token.
 	Auth *Auth `yaml:"auth"`
-	// Authorization decides which tools each caller may use on which targets. It is required with Auth and not allowed without it.
+	// Authorization decides which tools each caller may use on which targets. It is required with Auth unless Auth has
+	// TokenExchange, and not allowed otherwise.
 	Authorization *Authorization `yaml:"authorization"`
 	// AllowWrites, when true, lets the server offer and run the tools that write, such as start_workflow. With
 	// Authorization, only the profiles with their own AllowWrites give them.
@@ -129,6 +133,46 @@ type Auth struct {
 	ScopesSupported []string `yaml:"scopes_supported"`
 	// AuthorizationServer is the authorization server advertised to clients; Issuer if empty.
 	AuthorizationServer string `yaml:"authorization_server"`
+	// TokenExchange, when set, makes the server exchange each caller's access token at Issuer for a Temporal token,
+	// which it connects to every target with, so that Temporal checks the caller's own permissions.
+	TokenExchange *TokenExchange `yaml:"token_exchange"`
+}
+
+// TokenExchange is how the server exchanges a caller's access token for a Temporal token (RFC 8693),
+// authenticating to the identity provider with a private key JWT (RFC 7523).
+type TokenExchange struct {
+	ClientID string `yaml:"client_id"`
+	// PrivateKey says where to read the PEM RSA private key that the server signs its client assertions with.
+	PrivateKey Secret `yaml:"private_key"`
+	// Audience is the audience of the Temporal token the server requests.
+	Audience string `yaml:"audience"`
+}
+
+// LoadKey reads the private key and parses it as a PEM RSA private key, in PKCS #1 or PKCS #8 form.
+func (e *TokenExchange) LoadKey() (*rsa.PrivateKey, error) {
+	data, err := e.PrivateKey.Read()
+	if err != nil {
+		return nil, err
+	}
+	if block, _ := pem.Decode([]byte(data)); block != nil {
+		if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+			return key, nil
+		}
+		if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+			if key, ok := key.(*rsa.PrivateKey); ok {
+				return key, nil
+			}
+		}
+	}
+	return nil, errors.New("not a PEM RSA private key")
+}
+
+// TokenExchange returns the TokenExchange of c's Auth, or nil if it has none.
+func (c *Config) TokenExchange() *TokenExchange {
+	if c.Auth == nil {
+		return nil
+	}
+	return c.Auth.TokenExchange
 }
 
 // Target is a named Temporal namespace at an address that the server connects to.
@@ -140,14 +184,14 @@ type Target struct {
 	// TLSServerName, when set, replaces Address's host as the name the server
 	// asks for in the TLS handshake and checks the target's certificate against,
 	// for an Address whose host the certificate does not name, such as a private
-	// endpoint. It requires APIKey or TLS.
+	// endpoint. It requires APIKey, TLS or the Auth's TokenExchange.
 	TLSServerName string `yaml:"tls_server_name"`
 	Namespace     string `yaml:"namespace"`
 	// APIKey says where to read the target's API key.
 	APIKey *Secret `yaml:"api_key"`
 	// TLS is the client certificate the server presents to the target instead of
-	// an API key. With either, the server connects over TLS; with neither it
-	// connects in plaintext with no credentials.
+	// an API key. With either, or with the Auth's TokenExchange, the server connects
+	// over TLS; otherwise it connects in plaintext with no credentials.
 	TLS *Certificate `yaml:"tls"`
 	// PayloadHandling says how tool responses show the target's payloads:
 	// PayloadOmit, PayloadPassthrough or PayloadDecode. Empty means PayloadOmit.
@@ -273,9 +317,10 @@ func (s *Secret) Read() (string, error) {
 	return v, nil
 }
 
-// CheckSecrets reads every secret in c once: each target's api_key and each
-// codec's authorization_header. It fails if an environment variable is unset or
-// empty, or a file cannot be read or is empty, and reports every such secret.
+// CheckSecrets reads every secret in c once: each target's api_key, each
+// codec's authorization_header and the token exchange's private_key. It fails if
+// an environment variable is unset or empty, a file cannot be read or is empty, or
+// the private_key is not a PEM RSA private key, and reports every such secret.
 // Parse and ParseStdio read no secrets, so the server calls CheckSecrets after
 // loading its config.
 func (c *Config) CheckSecrets() error {
@@ -292,6 +337,11 @@ func (c *Config) CheckSecrets() error {
 			if _, err := h.Read(); err != nil {
 				errs = append(errs, fmt.Errorf("codecs: %q: authorization_header: %w", name, err))
 			}
+		}
+	}
+	if e := c.TokenExchange(); e != nil {
+		if _, err := e.LoadKey(); err != nil {
+			errs = append(errs, fmt.Errorf("auth: token_exchange: private_key: %w", err))
 		}
 	}
 	return errors.Join(errs...)
@@ -353,6 +403,15 @@ func decode(data []byte, dir string, validate func(*Config, *keyNodes) error) (*
 	cfg.resolvePaths(dir)
 	emptyIfPresent(&cfg.ListenTLS, keys.ListenTLS)
 	emptyIfPresent(&cfg.Auth, keys.Auth)
+	var auth struct {
+		TokenExchange yaml.Node `yaml:"token_exchange"`
+	}
+	if err := keys.Auth.Decode(&auth); err != nil {
+		return nil, err
+	}
+	if cfg.Auth != nil {
+		emptyIfPresent(&cfg.Auth.TokenExchange, auth.TokenExchange)
+	}
 	emptyIfPresent(&cfg.Authorization, keys.Authorization)
 	var authorization struct {
 		Profiles map[string]struct {
@@ -429,6 +488,9 @@ func (c *Config) resolvePaths(dir string) {
 	resolve(&c.AuditLogFile, &c.ErrorLogFile)
 	if c.ListenTLS != nil {
 		resolve(&c.ListenTLS.CertFile, &c.ListenTLS.KeyFile)
+	}
+	if e := c.TokenExchange(); e != nil {
+		resolve(&e.PrivateKey.File)
 	}
 	for i := range c.Targets {
 		t := &c.Targets[i]
@@ -548,7 +610,9 @@ func (c *Config) validateHTTP() error {
 		errs = append(errs, c.Auth.validate()...)
 	}
 	switch {
-	case c.Auth != nil && c.Authorization == nil:
+	case c.TokenExchange() != nil && c.Authorization != nil:
+		errs = append(errs, errors.New("authorization: not allowed with auth: token_exchange, since Temporal checks each caller's own permissions"))
+	case c.Auth != nil && c.TokenExchange() == nil && c.Authorization == nil:
 		errs = append(errs, errors.New("authorization: required with an auth section"))
 	case c.Auth == nil && c.Authorization != nil:
 		errs = append(errs, errors.New("authorization: not allowed without an auth section, whose access tokens carry the claims that rules match"))
@@ -570,6 +634,7 @@ func (c *Config) validateTargets() error {
 		target int
 	}
 	var aliases []seenAlias
+	exchange := c.TokenExchange() != nil
 	for i, t := range c.Targets {
 		label := fmt.Sprintf("targets[%d]", i)
 		for _, f := range []struct{ name, value string }{{"name", t.Name}, {"description", t.Description}, {"address", t.Address}, {"namespace", t.Namespace}} {
@@ -617,7 +682,10 @@ func (c *Config) validateTargets() error {
 		if t.APIKey != nil && t.TLS != nil {
 			errs = append(errs, fmt.Errorf("%s: at most one of api_key or tls is allowed", label))
 		}
-		if t.TLSServerName != "" && t.APIKey == nil && t.TLS == nil {
+		if exchange && (t.APIKey != nil || t.TLS != nil) {
+			errs = append(errs, fmt.Errorf("%s: api_key and tls are not allowed with auth: token_exchange, which connects to every target with the caller's own Temporal token", label))
+		}
+		if t.TLSServerName != "" && t.APIKey == nil && t.TLS == nil && !exchange {
 			errs = append(errs, fmt.Errorf("%s: tls_server_name: not allowed without api_key or tls, since with neither the server connects in plaintext", label))
 		}
 		if strings.TrimSpace(t.TLSServerName) != t.TLSServerName {
@@ -871,6 +939,16 @@ func (a *Auth) validate() []error {
 	}
 	if len(a.RequiredScopes) == 0 {
 		errs = append(errs, errors.New("auth: required_scopes: at least one scope is required; use your API's scope as it appears in the scope or scp claim of a decoded access token"))
+	}
+	if e := a.TokenExchange; e != nil {
+		for _, f := range []struct{ name, value string }{{"client_id", e.ClientID}, {"audience", e.Audience}} {
+			if strings.TrimSpace(f.value) == "" {
+				errs = append(errs, fmt.Errorf("auth: token_exchange: %s is required", f.name))
+			}
+		}
+		if err := validateSecret("auth: token_exchange: private_key", &e.PrivateKey); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	for _, f := range []struct {
 		name   string

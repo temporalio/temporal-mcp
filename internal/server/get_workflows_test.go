@@ -2739,7 +2739,7 @@ func TestToolsOnDevServer(t *testing.T) {
 	})
 
 	t.Run("workflows by profile", func(t *testing.T) {
-		issuer, sign := newTestIssuer(t)
+		issuer, sign := newTestIssuer(t, nil)
 		authCfg, err := config.Parse(fmt.Appendf(nil, "listen: 127.0.0.1:0\n"+
 			"allow_writes: true\n"+
 			"targets:\n"+

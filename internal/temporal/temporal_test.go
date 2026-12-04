@@ -384,6 +384,22 @@ func TestCredentialReceivesCallContext(t *testing.T) {
 	default:
 		t.Fatal("credential was not called")
 	}
+
+	waiting, err := lazyClient(target, "test", "0", exchangeCredential(func(ctx context.Context, _ *identity.Caller) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}), nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(waiting.Close)
+	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	ctx = WithTool(identity.WithCaller(ctx, caller), "t", []string{workflowservice.WorkflowService_GetSystemInfo_FullMethodName}, []string{"a"})
+	_, err = waiting.WorkflowService().GetSystemInfo(ctx, &workflowservice.GetSystemInfoRequest{})
+	if code := serviceerror.ToStatus(err).Code(); code != codes.DeadlineExceeded || strings.Contains(err.Error(), TokenExchangeFailed) {
+		t.Errorf("a call whose deadline ends during the exchange failed with %v, want DeadlineExceeded without %q", err, TokenExchangeFailed)
+	}
 }
 
 func TestCloseClosesCloudOpsClients(t *testing.T) {

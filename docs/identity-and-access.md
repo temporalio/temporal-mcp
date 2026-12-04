@@ -16,13 +16,15 @@ For a complete configuration, see the
   obtains a token for the user.
 - **Identity provider:** the authorization server that authenticates the user
   and issues a signed access token.
-- **MCP resource server:** Temporal MCP, which validates the token and
-  maps its claims to tools and targets.
+- **MCP resource server:** Temporal MCP, which validates the token and, without
+  [token exchange](#token-exchange), maps its claims to tools and targets.
 - **Temporal target:** a configured namespace that the MCP server reaches with
-  its own API key or mTLS certificate.
+  its own API key or mTLS certificate, or, with
+  [token exchange](#token-exchange), with a Temporal token for the user.
 
-The user's access token is not forwarded to Temporal. Likewise, the Temporal
-credential is never sent to the MCP client.
+The user's access token is not forwarded to Temporal. With token exchange, the
+server sends it only to the identity provider, in exchange for a Temporal token.
+Likewise, no Temporal credential is ever sent to the MCP client.
 
 ## Requirements
 
@@ -39,13 +41,14 @@ The server trusts one identity provider and needs:
 - An OAuth **scope** for the MCP API. It must be registered with the identity
   provider, requested by the client, and present in the `scope` or `scp` claim
   of every access token.
-- OIDC discovery and signing-key endpoints reachable from the server.
+- OIDC discovery and signing-key endpoints reachable from the server, and,
+  with token exchange, the token endpoint.
 - A signed JWT **access token** with a `sub` claim, using one of the signature
   algorithms supported by the server. An ID token describes a sign-in to the
   client and must not be used as the API bearer token. The
   [config reference](config.md#auth) lists the supported algorithms.
-- An existing group-membership claim configured to appear in access tokens for
-  the MCP API.
+- Without token exchange, an existing group-membership claim configured to
+  appear in access tokens for the MCP API.
 
 The MCP server is an OAuth resource server. It validates tokens and publishes
 protected-resource metadata, but it does not create users, assign groups, or
@@ -70,14 +73,15 @@ issuer, audience, and authorization claims satisfy the MCP server config.
 
 **In the identity provider:** register the canonical MCP URL as the API's
 resource identifier, expose a delegated scope for that API, allow the MCP client
-to request it, grant any required consent, and include the chosen existing group
-in the access token.
+to request it, grant any required consent and, without token exchange, include
+the chosen existing group in the access token.
 
 **In the Temporal MCP config:** set `auth.resource` to that same canonical URL,
 enter the provider's issuer and the MCP API audience, and set
 `auth.required_scopes` to that scope as it appears in a decoded access token.
-Then map the group claim to a profile. The scope lets the client obtain a token
-that Temporal MCP accepts; the profile controls its tools and Temporal targets.
+Without token exchange, map the group claim to a profile. The scope lets the
+client obtain a token that Temporal MCP accepts; the profile controls its tools
+and Temporal targets.
 
 The Temporal Cloud Web UI is a separate relying party. Its SSO configuration does not
 provide an access token for Temporal MCP. The identity provider must issue a
@@ -92,9 +96,9 @@ The identity provider and MCP configuration answer different questions:
 | Is this token authentic and intended for the MCP API? | `auth.issuer` and `auth.audience` validate issuer, signature, time, and audience |
 | Was this token granted the MCP API's scope? | `auth.required_scopes` checks the token's `scope` or `scp` claim |
 | Which users belong to a group? | Identity-provider group membership |
-| What may that group do in MCP? | `authorization.profiles` lists tools, targets and startable workflows; writes require `allow_writes: true` both at the top level and in the profile |
-| Which token claim grants which MCP profile? | `authorization.rules` maps a claim value to a profile |
-| What may the server do in Temporal? | The API key or mTLS identity configured on each target |
+| What may that group do in MCP? | `authorization.profiles` lists tools, targets and startable workflows; writes require `allow_writes: true` both at the top level and in the profile; not used with `auth.token_exchange` |
+| Which token claim grants which MCP profile? | `authorization.rules` maps a claim value to a profile; not used with `auth.token_exchange` |
+| What may the server do in Temporal? | The API key or mTLS identity configured on each target, or with `auth.token_exchange`, the user's own Temporal permissions |
 
 A profile is a named set of tool and target permissions. A rule grants that
 profile when a token contains a matching claim. The profile name therefore
@@ -128,6 +132,23 @@ targets that profile can use. No Temporal-specific role is required in the
 identity provider. Use the group value exactly as it appears in the access
 token; depending on the provider, that may be a name or an ID.
 
+## Token exchange
+
+With `auth.token_exchange`, the server calls Temporal as each user, with a
+Temporal token it gets for them from the identity provider, so Temporal checks
+the user's own permissions instead of MCP profiles, as the
+[config reference](config.md#token_exchange) describes.
+
+**In the identity provider:** register Temporal MCP as a client that
+authenticates with a private key JWT (RFC 7523), give it the public key, and
+allow it to exchange access tokens for the MCP API for tokens for Temporal.
+
+**In the Temporal MCP config:** under `auth.token_exchange`, set `client_id` to
+that client's ID, `private_key` to where the server reads the private key, and
+`audience` to the identifier the provider gives Temporal. The
+[token exchange example](../examples/http-token-exchange-config.yaml) shows a
+complete config.
+
 ## Interpreting Failures
 
 - **The identity provider rejects the token request:** the requested resource
@@ -152,9 +173,23 @@ token; depending on the provider, that may be a name or an ID.
   `workflows` does not declare the type or none of the caller's profiles for
   that target lists it in `workflows`. `list_startable_workflows` shows the
   types the caller can start there.
+- **The identity provider refuses the token exchange:** the tool returns
+  `permission_denied`, and the server log has the provider's `error` and
+  `error_description`.
+- **The identity provider rate-limits the token exchange (HTTP 429):** the tool
+  returns `rate_limited`, marked retryable, and the server log has the cause.
+- **The token exchange fails for another reason, such as a provider outage:**
+  the tool returns `temporal_unavailable`, marked retryable, and the server log
+  has the cause.
+- **The token exchange does not finish before the Temporal call times out:**
+  the tool returns `timeout`, marked retryable.
+- **A token exchange fails in `check_connection`:** instead of these codes, the
+  `server` stage fails, and its reason starts with the gRPC code, such as
+  `PermissionDenied` for a refused exchange.
 - **MCP authorization succeeds, Temporal denies the call:** the tool reports
-  permission denied because the target credential lacks the required
-  backend permission, such as Write for `start_workflow`.
+  permission denied because the target credential, or with token exchange the
+  user, lacks the required backend permission, such as Write for
+  `start_workflow`.
 
 This fail-closed behavior lets identity, MCP policy, and Temporal permissions
 be tested separately.

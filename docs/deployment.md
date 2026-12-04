@@ -15,12 +15,12 @@ fields, see the [config reference](config.md).
 | Mode | Who it serves | User authentication | Where Temporal credentials live | Use it for |
 | --- | --- | --- | --- | --- |
 | stdio | One developer | The local operating-system session | On the developer's machine | Individual evaluation and local development |
-| Centrally hosted HTTPS | A team or an entire organization | OIDC access tokens from the organization's identity provider | On the server host | A centrally managed internal deployment |
+| Centrally hosted HTTPS | A team or an entire organization | OIDC access tokens from the organization's identity provider | On the server host, or none with token exchange | A centrally managed internal deployment |
 
 Use stdio for an individual evaluation. For a centrally hosted deployment,
-configure OIDC authentication and authorization and expose the MCP endpoint
-only over HTTPS through the organization's approved internal access path. Do
-not expose plain HTTP on the network.
+configure OIDC authentication and, without token exchange, authorization, and
+expose the MCP endpoint only over HTTPS through the organization's approved
+internal access path. Do not expose plain HTTP on the network.
 
 Follow your coding agent's instructions for adding an MCP server. For a
 centrally hosted deployment, add the HTTPS URL ending in `/mcp` and sign in. For
@@ -31,7 +31,9 @@ stdio, configure the agent to launch `temporal-mcp --stdio --config <path>`.
 Users do not connect directly to Temporal and do not need its API key or mTLS
 private key. The MCP server terminates the user connection, authorizes the tool
 call, and makes the corresponding Temporal request with a target credential it
-holds.
+holds. With [token exchange](identity-and-access.md#token-exchange), it instead
+makes the request with a Temporal token it gets for the user from the identity
+provider, and Temporal authorizes the call.
 
 ```mermaid
 sequenceDiagram
@@ -43,16 +45,17 @@ sequenceDiagram
     User->>IdP: Sign in and request an access token
     IdP-->>User: Issue access token
     User->>MCP: Start MCP interaction with access token
-    MCP->>Temporal: Call using API key or mTLS certificate
+    MCP->>Temporal: Call using API key, mTLS certificate or exchanged Temporal token
     Temporal-->>MCP: Return Temporal data
     MCP-->>User: Return MCP result
 ```
 
-These are independent trust relationships:
+These are separate trust relationships:
 
 1. The identity provider authenticates a user to Temporal MCP.
 2. A target API key or mTLS certificate authenticates
-   Temporal MCP to Temporal.
+   Temporal MCP to Temporal, or, with token exchange, the user's Temporal token
+   authenticates the user to Temporal.
 
 ## Central deployment
 
@@ -66,7 +69,9 @@ These are independent trust relationships:
    plain HTTP on the network. A load balancer's health check can use
    `/healthz`, which answers 200 without a token.
 3. **Add the Temporal targets.** For each namespace, configure its address,
-   namespace name, and API key or mTLS certificate. Keep file-backed credentials
+   namespace name and, unless the server uses
+   [token exchange](identity-and-access.md#token-exchange), its API key or mTLS
+   certificate. Keep file-backed credentials
    in protected paths on the host and use least-privileged credentials. For
    Temporal Cloud, prefer an API key from a read-only service account when API
    keys are available; use mTLS when the namespace does not accept API keys. A
@@ -76,7 +81,8 @@ These are independent trust relationships:
    audience for Temporal MCP. Register the canonical MCP URL as the API resource
    in the identity provider and expose a scope for it. In the MCP config, set
    `auth.resource` to the same URL, require the same scope with
-   `auth.required_scopes`, and map the chosen existing group claim to a profile.
+   `auth.required_scopes`, and either map the chosen existing group claim to a
+   profile or set up [token exchange](identity-and-access.md#token-exchange).
    See [Identity and access](identity-and-access.md).
 5. **Configure payload access.** Use `passthrough` to return payloads as Temporal
    stores them, `decode` with a codec server to return codec-encrypted payloads,
@@ -85,13 +91,16 @@ These are independent trust relationships:
    input of runs that agents start is stored unencrypted.
 6. **Create the config and start the server.** The
    [centrally hosted OIDC and mTLS
-   example](../examples/http-oidc-mtls-config.yaml) shows the complete YAML.
+   example](../examples/http-oidc-mtls-config.yaml) shows the complete YAML, and
+   the [token exchange example](../examples/http-token-exchange-config.yaml)
+   shows it with token exchange.
    Start it with `temporal-mcp --config <path>` and capture the audit records and
    error logs.
 7. **Test from an MCP client.** Sign in as a user with the intended access, then
    call `list_available_targets`, `check_connection`, and one read tool.
 8. **Verify access.** Confirm that users see the tools and targets assigned to
-   their profiles, and review the resulting audit records.
+   their profiles or, with token exchange, that Temporal allows each user only
+   what their own permissions give, and review the resulting audit records.
 
 ## Kubernetes
 
@@ -99,12 +108,15 @@ The Helm chart attached to each release runs the server on Kubernetes. These
 steps replace Central deployment steps 1, 2 and 6, and its steps 7 and 8 then
 test and verify the deployment.
 
-1. **Create the Secrets.** Store the targets' API keys or client certificates
-   in Kubernetes Secrets, and the `listen_tls` certificate and key when the
-   server terminates TLS itself.
+1. **Create the Secrets.** Store the targets' API keys or client certificates,
+   or, with token exchange, the `auth.token_exchange` private key, in Kubernetes
+   Secrets, and the `listen_tls` certificate and key when the server terminates
+   TLS itself.
 2. **Create the config.** Start from the
-   [API-key example](../examples/http-auth-config.yaml), and configure the
-   targets, sign-in and payloads as Central deployment steps 3 to 5 describe.
+   [API-key example](../examples/http-auth-config.yaml), or the
+   [token exchange example](../examples/http-token-exchange-config.yaml) with
+   token exchange, and configure the targets, sign-in and payloads as Central
+   deployment steps 3 to 5 describe.
 3. **Write the values file.** It maps the Secrets to the environment variables
    and files that the config names, as
    [examples/helm-values.yaml](../examples/helm-values.yaml) does for the
@@ -149,21 +161,23 @@ Every successful Temporal call must pass all of these controls:
    target's `workflows`, each on its declared task queue, and never terminates
    one. The server offers `start_workflow` only when the config sets
    [`allow_writes: true`](config.md#allow_writes).
-2. **The caller's MCP profile.** Authorization profiles grant specific tools on
-   specific configured targets. Only a profile that lists `start_workflow` and
-   sets its own `allow_writes: true` grants it, and only for the workflow types
-   in the profile's `workflows`. A valid token that matches no rule receives no
-   tools or targets.
+2. **The caller's MCP profile.** Without
+   [token exchange](identity-and-access.md#token-exchange), authorization
+   profiles grant specific tools on specific configured targets. Only a profile
+   that lists `start_workflow` and sets its own `allow_writes: true` grants it,
+   and only for the workflow types in the profile's `workflows`. A valid token
+   that matches no rule receives no tools or targets.
 3. **The target credential.** Temporal accepts only the operations and
-   namespaces allowed to the API key or mTLS identity used for that target.
+   namespaces allowed to the API key or mTLS identity used for that target, or,
+   with token exchange, to the user.
 4. **The configured target boundary.** Tool calls cannot supply a different
    endpoint or use a configured target to cross into another namespace.
 
-The identity provider supplies group membership in the access token. The MCP
-YAML decides what that group can use inside this server. There is no MCP
-administration UI: changing the mapping means changing the server configuration
-and restarting the process, or having it reload the configuration with
-[`--watch-config`](config.md#--watch-config).
+The identity provider supplies group membership in the access token. Without
+token exchange, the MCP YAML decides what that group can use inside this
+server. There is no MCP administration UI: changing the mapping means changing
+the server configuration and restarting the process, or having it reload the
+configuration with [`--watch-config`](config.md#--watch-config).
 
 ## Changes
 
@@ -203,8 +217,9 @@ require a restart to change.
 - **A tool is visible but a target is not:** confirm that the matched profile
   grants that tool on that target's configured name.
 - **`check_connection` fails:** check network reachability, the target address
-  and namespace, and the server-held API key or mTLS certificate. User SSO does
-  not authenticate this hop.
+  and namespace, and the server-held API key or mTLS certificate or, with token
+  exchange, the user's own Temporal permissions. Without token exchange, user
+  SSO does not authenticate this hop.
 - **Certificate rotation appears ineffective:** existing connections may still
   use the old certificate; ensure the remote service accepts the new one and
   establish a new connection.
@@ -218,7 +233,9 @@ require a restart to change.
   authorization server.
 - An MCP client obtains an **access token**, not an ID token, whose `iss` and
   `aud` match the server config.
-- Users with different claims see exactly the intended tools and targets.
-- `check_connection` succeeds for every target a user is allowed to see.
+- Without token exchange, users with different claims see exactly the intended
+  tools and targets.
+- `check_connection` succeeds for every target a user is allowed to see or, with
+  token exchange, has Temporal permissions on.
 - Audit records identify the token issuer, subject, tool, target, and outcome.
 - Payloads are omitted, passed through, or decoded as intended.

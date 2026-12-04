@@ -1,0 +1,42 @@
+# HTTPS with auth and token exchange, for a shared deployment: the server
+# exchanges each caller's access token at the identity provider for a Temporal
+# token, so Temporal checks each caller's own permissions.
+# See docs/config.md#token_exchange.
+listen: 0.0.0.0:8443
+listen_tls:
+  cert_file: /etc/temporal-mcp/tls.crt
+  key_file: /etc/temporal-mcp/tls.key
+
+auth:
+  # Where MCP clients reach this server.
+  resource: https://temporal-mcp.example.com/mcp
+  issuer: https://login.example.com/
+  # Identifies this server as an API, never the app users sign in with.
+  audience: https://temporal-mcp.example.com/mcp
+  # The scope you gave this server's API, as access tokens carry it in their scope or scp claim.
+  required_scopes: [temporal.read]
+  token_exchange:
+    # This server's client at the identity provider, which authenticates with a private key JWT.
+    client_id: pZ7qL2wN9xR4tV6yB3mK8cF1hJ5sD0gA
+    private_key: {file: /etc/temporal-mcp/token-exchange.key}
+    # The identifier the identity provider gives Temporal, which the Temporal tokens are for.
+    audience: https://temporal.example.com
+
+# Lets every caller start the targets' workflows, where Temporal lets them.
+allow_writes: true
+
+# No api_key or tls: the server calls each target with the caller's Temporal token.
+targets:
+  - name: payments-prod
+    description: Production namespace of the payments service.
+    address: payments-prod.a1b2c.tmprl.cloud:7233
+    namespace: payments-prod.a1b2c
+  - name: orders-prod
+    description: Production namespace of the orders service.
+    address: orders-prod.a1b2c.tmprl.cloud:7233
+    namespace: orders-prod.a1b2c
+    workflows:
+      - type: OrderBackfillWorkflow
+        task_queue: orders
+        description: Re-runs fulfillment for a list of order IDs.
+        input_schema: [{type: object, required: [order_ids], properties: {order_ids: {type: array, items: {type: string}}}}]

@@ -26,10 +26,11 @@ type targetsKey struct{}
 // every other tool call the targets its caller may use the tool on, or, for
 // list_available_targets, the targets its caller may use any tool on, under the
 // config of the snapshot that pin gave the request. access maps each tool to
-// "read" or "write". Without auth, tools that write require AllowWrites.
+// "read" or "write". When the server authorizes nothing itself, tools that
+// write require AllowWrites.
 func authorize(access map[string]string) mcp.Middleware {
 	callerGrants := func(sn *snapshot, req mcp.Request) map[string][]string {
-		if sn.cfg.Auth != nil {
+		if !authorizesNothing(sn.cfg) {
 			return grants(sn.cfg, req, access)
 		}
 		g := map[string][]string{}
@@ -86,7 +87,7 @@ func toolTargets(ctx context.Context) []string {
 
 // mayUse reports whether the caller of req may use a read-only tool on the target with the given name.
 func mayUse(cfg *config.Config, req mcp.Request, tool, target string) bool {
-	if cfg.Auth == nil {
+	if authorizesNothing(cfg) {
 		return true
 	}
 	for _, p := range callerProfiles(cfg.Authorization, req) {
@@ -132,10 +133,8 @@ func callerProfiles(a *config.Authorization, req mcp.Request) []config.Profile {
 	return profiles
 }
 
-// startableWorkflows returns the workflows of t that the caller of req may start: without auth, every one, and with
-// it, each one whose type is in the workflows of a caller's profile that may write and has t in its targets.
 func startableWorkflows(cfg *config.Config, req mcp.Request, t *config.Target) []config.Workflow {
-	if cfg.Auth == nil {
+	if authorizesNothing(cfg) {
 		return t.Workflows
 	}
 	var types []string
@@ -163,6 +162,10 @@ func matches(r config.Rule, caller *identity.Caller) bool {
 // offeredWithoutWrites reports whether tool only reads and does not come with start_workflow.
 func offeredWithoutWrites(access map[string]string, tool string) bool {
 	return access[tool] == "read" && tool != "list_startable_workflows"
+}
+
+func authorizesNothing(cfg *config.Config) bool {
+	return cfg.Auth == nil || cfg.TokenExchange() != nil
 }
 
 func resolveProfileTools(cfg *config.Config, tools []string, access map[string]string, logger *slog.Logger) error {

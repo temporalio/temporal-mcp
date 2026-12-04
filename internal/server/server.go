@@ -1,7 +1,7 @@
 // Package server exposes the MCP tools as an MCP server, which runs over stdio or, through
 // NewMux, over streamable HTTP. With auth configured, NewMux puts the token check in front
-// of /mcp, limits each caller to the tools and targets that the authorization section
-// gives it, and serves the protected resource metadata.
+// of /mcp and serves the protected resource metadata, and an authorization section limits
+// each caller to the tools and targets it gives the caller.
 package server
 
 import (
@@ -104,7 +104,9 @@ func addTool[In, Out any](s *toolServer, def *mcp.Tool, rpcs []string, h mcp.Too
 		if req.Extra != nil {
 			ctx = payload.WithRequestHeader(ctx, req.Extra.Header)
 			if req.Extra.TokenInfo != nil {
-				ctx = identity.WithCaller(ctx, identity.CallerFromTokenInfo(req.Extra.TokenInfo))
+				caller := identity.CallerFromTokenInfo(req.Extra.TokenInfo)
+				caller.AccessToken = identity.BearerToken(req.Extra.Header)
+				ctx = identity.WithCaller(ctx, caller)
 			}
 		}
 		_, out, err := h(ctx, req, in)
@@ -232,8 +234,8 @@ type Server struct {
 
 // NewServer returns the MCP server for the given configuration, making
 // Temporal calls through clients and rendering the payloads in tool responses
-// with payloads. Without auth, tools that write require cfg.AllowWrites;
-// with auth, each caller may use only what cfg's authorization gives it.
+// with payloads. Without authorization, tools that write require cfg.AllowWrites;
+// with it, each caller may use only what cfg's authorization gives it.
 // records gets an audit record of each tool call, as a line of JSON; a call
 // whose record cannot be written fails. logger gets the cause of each internal
 // error.
@@ -241,7 +243,7 @@ type Server struct {
 // Once ctx is done, the server cancels each request in progress and each
 // request it gets, whatever its MCP protocol version, so tool calls end with
 // outcome cancelled.
-// It fails if cfg has an auth section but no authorization, if an
+// It fails if cfg has an auth section without token_exchange but no authorization, if an
 // authorization profile names a tool the server does not have or
 // list_startable_workflows, if a profile's ToolsDeny leaves it no tools, if a
 // profile has Workflows without start_workflow or start_workflow without
@@ -275,7 +277,7 @@ func (s *Server) Reload(cfg *config.Config, clients *temporal.Clients, payloads 
 
 // resolveAuthorization checks cfg's authorization and sets its profiles' Tools as NewServer describes.
 func (s *Server) resolveAuthorization(cfg *config.Config) error {
-	if cfg.Auth != nil && cfg.Authorization == nil {
+	if cfg.Auth != nil && cfg.TokenExchange() == nil && cfg.Authorization == nil {
 		return errors.New("authorization: required with an auth section")
 	}
 	return resolveProfileTools(cfg, s.tools, s.access, s.logger)

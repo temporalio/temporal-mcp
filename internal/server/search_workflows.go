@@ -146,9 +146,9 @@ func searchWorkflows(cfg *config.Config, clients *temporal.Clients, names *searc
 
 // checkFields returns an invalid_argument error naming, in the order given, each name in fields that is not
 // workflow_id, run_id or a search attribute on t. Names in coreSearchAttributes, names already listed for t and, on a
-// Temporal Cloud target with an API key, names with Temporal's reserved prefix (which may be built-ins newer than this
-// server's sadefs) need no call; otherwise t's search attributes are listed once, and if the listing fails or is
-// incomplete, every name passes unchecked.
+// Temporal Cloud target with an API key or token exchange, names with Temporal's reserved prefix (which may be
+// built-ins newer than this server's sadefs) need no call; otherwise t's search attributes are listed once, and if the
+// listing fails or is incomplete, every name passes unchecked.
 func checkFields(ctx context.Context, req *mcp.CallToolRequest, cfg *config.Config, clients *temporal.Clients, names *searchAttributeNames, t *config.Target, fields []string) error {
 	hasCloudOps := clients.CloudOps(t.Name) != nil
 	passes := func(f string) bool {

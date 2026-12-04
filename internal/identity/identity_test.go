@@ -642,20 +642,26 @@ func TestRequireTokenWithScopes(t *testing.T) {
 
 func TestRequireTokenClockSkew(t *testing.T) {
 	idp := newIssuer(t)
-	a := authConfig(idp.URL)
 	now := time.Now()
 	tests := []struct {
 		name, claim string
 		at          time.Time
 		want        int
+		exchange    bool
 	}{
-		{"expired within leeway", "exp", now.Add(-30 * time.Second), http.StatusOK},
-		{"expired beyond leeway", "exp", now.Add(-75 * time.Second), http.StatusUnauthorized},
-		{"not yet valid within leeway", "nbf", now.Add(30 * time.Second), http.StatusOK},
-		{"not yet valid beyond leeway", "nbf", now.Add(75 * time.Second), http.StatusUnauthorized},
+		{"expired within leeway", "exp", now.Add(-30 * time.Second), http.StatusOK, false},
+		{"expired beyond leeway", "exp", now.Add(-75 * time.Second), http.StatusUnauthorized, false},
+		{"not yet valid within leeway", "nbf", now.Add(30 * time.Second), http.StatusOK, false},
+		{"not yet valid beyond leeway", "nbf", now.Add(75 * time.Second), http.StatusUnauthorized, false},
+		{"expired within leeway, with token exchange", "exp", now.Add(-30 * time.Second), http.StatusUnauthorized, true},
+		{"not yet valid within leeway, with token exchange", "nbf", now.Add(30 * time.Second), http.StatusOK, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			a := authConfig(idp.URL)
+			if tt.exchange {
+				a.TokenExchange = &config.TokenExchange{}
+			}
 			claims := idp.claims()
 			claims[tt.claim] = tt.at.Unix()
 			if w, _, _ := serve(a, idp.sign(t, claims)); w.Code != tt.want {

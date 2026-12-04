@@ -8,7 +8,7 @@ require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.8.1-0.20260914075210-e40f35d137b7
-	github.com/nexus-rpc/sdk-go v0.7.0
+	github.com/nexus-rpc/sdk-go v0.8.0
 	go.temporal.io/api v1.64.3
 	go.temporal.io/cloud-sdk v0.23.0
 	go.temporal.io/sdk v1.51.0

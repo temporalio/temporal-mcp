@@ -1,7 +1,8 @@
 // Package identity makes the server an OAuth resource server: it verifies the
 // access tokens of MCP requests, serves the protected resource metadata that
-// tells clients where to get them, and carries the verified caller to the code
-// that serves the requests.
+// tells clients where to get them, carries the verified caller to the code
+// that serves the requests, and exchanges a caller's access token for a Temporal
+// token.
 package identity
 
 import (
@@ -63,6 +64,8 @@ type Caller struct {
 	Subject string
 	// Claims are the verified claims of the caller's access token.
 	Claims map[string]any
+	// AccessToken is the caller's access token, which only the caller in a tool handler's context has.
+	AccessToken string
 }
 
 type callerKey struct{}
@@ -84,6 +87,15 @@ func CallerFromTokenInfo(ti *auth.TokenInfo) *Caller {
 	iss, _ := ti.Extra["iss"].(string)
 	sub, _ := ti.Extra["sub"].(string)
 	return &Caller{Issuer: iss, Subject: sub, Claims: ti.Extra}
+}
+
+// BearerToken returns the access token in header's Authorization field, as RequireToken reads it, or "" if it has none.
+func BearerToken(header http.Header) string {
+	fields := strings.Fields(header.Get("Authorization"))
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "bearer") {
+		return ""
+	}
+	return fields[1]
 }
 
 // Scopes returns the scopes in the caller's claim named claim, such as scope or
@@ -135,7 +147,9 @@ func scopesSupported(a *config.Auth) []string {
 // instead, whether that last fetch succeeded or failed. Response bodies are
 // fixed ("no bearer token", "invalid token", "insufficient scope", "cannot
 // verify access tokens"); the reason for a rejected token or a 500 goes to
-// logger.
+// logger. A token stays valid for a minute past its exp, for clock skew, except
+// with a's TokenExchange, where it is rejected at its exp so that its client
+// refreshes it before the server exchanges it.
 func RequireToken(a *config.Auth, logger *slog.Logger, next http.Handler) http.Handler {
 	verify := newVerifier(a, logger)
 	opts := &auth.RequireBearerTokenOptions{ClockSkew: jwt.DefaultLeeway}
@@ -249,38 +263,44 @@ type issuer struct {
 	mu           sync.Mutex
 	discovery    *call
 	jwksURL      string
+	tokenURL     string
 	fetch        *call
 	keys         []jose.JSONWebKey
 	fetched      time.Time
+	// exact makes a token expire at its exp, with none of the leeway that nbf and iat keep.
+	exact           bool
+	requireTokenURL bool
 }
 
-func (i *issuer) discover(ctx context.Context) (string, error) {
+// discover returns the issuer's jwks_uri and its token_endpoint, which may be empty or invalid without requireTokenURL.
+func (i *issuer) discover(ctx context.Context) (jwksURL, tokenURL string, err error) {
 	i.mu.Lock()
 	if i.jwksURL != "" {
 		defer i.mu.Unlock()
-		return i.jwksURL, nil
+		return i.jwksURL, i.tokenURL, nil
 	}
 	c := i.discovery
 	if c == nil || c.isDone() && time.Since(c.finished) >= discoveryRetryInterval {
-		c = i.startCall(i.discoverJWKSURL)
+		c = i.startCall(i.discoverEndpoints)
 		i.discovery = c
 	}
 	i.mu.Unlock()
 	if err := c.wait(ctx); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if c.err != nil {
-		return "", c.err
+		return "", "", c.err
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.jwksURL, nil
+	return i.jwksURL, i.tokenURL, nil
 }
 
-func (i *issuer) discoverJWKSURL() error {
+func (i *issuer) discoverEndpoints() error {
 	var meta struct {
-		Issuer  string `json:"issuer"`
-		JWKSURL string `json:"jwks_uri"`
+		Issuer   string `json:"issuer"`
+		JWKSURL  string `json:"jwks_uri"`
+		TokenURL string `json:"token_endpoint"`
 	}
 	if err := i.get(strings.TrimSuffix(i.url, "/")+"/.well-known/openid-configuration", &meta); err != nil {
 		return fmt.Errorf("discovering issuer %s: %w", i.url, err)
@@ -288,18 +308,30 @@ func (i *issuer) discoverJWKSURL() error {
 	if meta.Issuer != i.url {
 		return fmt.Errorf("discovering issuer %s: discovery document names issuer %.*q", i.url, maxLoggedChars, meta.Issuer)
 	}
-	if meta.JWKSURL == "" {
-		return fmt.Errorf("discovering issuer %s: discovery document has no jwks_uri", i.url)
+	if err := i.checkEndpoint("jwks_uri", meta.JWKSURL); err != nil {
+		return err
 	}
-	if len(meta.JWKSURL) > maxURLBytes {
-		return fmt.Errorf("discovering issuer %s: jwks_uri is longer than %d bytes", i.url, maxURLBytes)
-	}
-	if u, err := url.Parse(meta.JWKSURL); err != nil || !i.allowedURL(u) || u.Host == "" {
-		return fmt.Errorf("discovering issuer %s: jwks_uri %q must be an https URL (http only for a loopback host, when the issuer is on one)", i.url, meta.JWKSURL)
+	if i.requireTokenURL {
+		if err := i.checkEndpoint("token_endpoint", meta.TokenURL); err != nil {
+			return err
+		}
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.jwksURL = meta.JWKSURL
+	i.jwksURL, i.tokenURL = meta.JWKSURL, meta.TokenURL
+	return nil
+}
+
+func (i *issuer) checkEndpoint(name, endpoint string) error {
+	if endpoint == "" {
+		return fmt.Errorf("discovering issuer %s: discovery document has no %s", i.url, name)
+	}
+	if len(endpoint) > maxURLBytes {
+		return fmt.Errorf("discovering issuer %s: %s is longer than %d bytes", i.url, name, maxURLBytes)
+	}
+	if u, err := url.Parse(endpoint); err != nil || !i.allowedURL(u) || u.Host == "" {
+		return fmt.Errorf("discovering issuer %s: %s %q must be an https URL (http only for a loopback host, when the issuer is on one)", i.url, name, endpoint)
+	}
 	return nil
 }
 
@@ -440,13 +472,13 @@ func matchingKeys(keys []jose.JSONWebKey, header jose.Header) []crypto.PublicKey
 }
 
 func (i *issuer) verify(ctx context.Context, token string, jws *jose.JSONWebSignature) (*auth.TokenInfo, error) {
-	jwksURL, err := i.discover(ctx)
+	jwksURL, _, err := i.discover(ctx)
 	if err != nil {
 		return nil, unavailableError{error: err}
 	}
 	keys, err := i.signingKeys(ctx, jwksURL, jws.Signatures[0].Header)
 	var unavailable unavailableError
-	if errors.As(err, &unavailable) && unavailable.rateLimited && expired(jws.UnsafePayloadWithoutVerification()) {
+	if errors.As(err, &unavailable) && unavailable.rateLimited && expired(jws.UnsafePayloadWithoutVerification(), i.exact) {
 		// A retry cannot make an expired token valid, so it gets the 401 that makes its client refresh it.
 		return nil, errors.New("token is expired")
 	}
@@ -474,6 +506,9 @@ func (i *issuer) verify(ctx context.Context, token string, jws *jose.JSONWebSign
 	if err := registered.Validate(jwt.Expected{}); err != nil {
 		return nil, err
 	}
+	if i.exact && registered.Expiry.Time().Before(time.Now()) {
+		return nil, errors.New("token is expired")
+	}
 	return &auth.TokenInfo{
 		UserID:     registered.Issuer + "#" + registered.Subject,
 		Expiration: registered.Expiry.Time(),
@@ -481,11 +516,14 @@ func (i *issuer) verify(ctx context.Context, token string, jws *jose.JSONWebSign
 	}, nil
 }
 
-// expired reports whether payload's exp claim, which is unverified, is past the
-// leeway.
-func expired(payload []byte) bool {
+// expired reports whether payload's exp claim, which is unverified, has passed:
+// with exact, at all, and otherwise by more than the leeway.
+func expired(payload []byte, exact bool) bool {
 	var claims jwt.Claims
-	return json.Unmarshal(payload, &claims) == nil && errors.Is(claims.Validate(jwt.Expected{}), jwt.ErrExpired)
+	if json.Unmarshal(payload, &claims) != nil {
+		return false
+	}
+	return errors.Is(claims.Validate(jwt.Expected{}), jwt.ErrExpired) || exact && claims.Expiry != nil && claims.Expiry.Time().Before(time.Now())
 }
 
 // parse returns the signed token if its alg is allowed, none of its claim names
@@ -524,13 +562,19 @@ func parse(token, issuer string) (*jose.JSONWebSignature, error) {
 	return jws, nil
 }
 
+func issuerFor(a *config.Auth, logger *slog.Logger) *issuer {
+	u, err := url.Parse(a.Issuer)
+	return &issuer{url: a.Issuer, loopback: err == nil && config.LoopbackHost(u.Hostname()), logger: logger}
+}
+
 func newVerifier(a *config.Auth, logger *slog.Logger) auth.TokenVerifier {
 	algs := make([]string, len(signingAlgorithms))
 	for k, alg := range signingAlgorithms {
 		algs[k] = string(alg)
 	}
-	u, err := url.Parse(a.Issuer)
-	iss := &issuer{url: a.Issuer, loopback: err == nil && config.LoopbackHost(u.Hostname()), verifyConfig: &oidc.Config{ClientID: a.Audience, SupportedSigningAlgs: algs, SkipExpiryCheck: true}, logger: logger}
+	iss := issuerFor(a, logger)
+	iss.exact = a.TokenExchange != nil
+	iss.verifyConfig = &oidc.Config{ClientID: a.Audience, SupportedSigningAlgs: algs, SkipExpiryCheck: true}
 	return func(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
 		jws, err := parse(token, iss.url)
 		if err != nil {

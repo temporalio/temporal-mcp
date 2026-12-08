@@ -1,6 +1,7 @@
 // The list_search_attributes tool, which lists the search attributes a target's Visibility
 // queries can use. Temporal Cloud refuses OperatorService calls from customer credentials,
-// so on Cloud the custom attributes come from the Cloud Ops API, which takes only API keys.
+// so on Cloud the custom attributes come from the Cloud Ops API, which takes an API key or
+// Temporal token but no client certificate.
 
 package server
 

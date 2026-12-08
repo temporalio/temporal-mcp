@@ -3,7 +3,12 @@
 This guide describes the identity contract for a centrally hosted
 Temporal MCP deployment. It is intentionally provider-neutral: an
 organization may use Entra ID, Okta, or another OpenID Connect provider, while
-the server needs the same small set of token properties from each one.
+the server needs the same small set of token properties from each one. With
+[token exchange](#token-exchange), users instead sign in through Temporal Cloud,
+so the setup for the organization's own identity provider in Components,
+Requirements, Registration and Configuration does not apply, and in
+[Token checks](#token-checks), `iss` must equal `https://login.tmprl.cloud/`
+rather than `auth.issuer`.
 
 For server placement and target credentials, see [Deployment](deployment.md).
 For a complete configuration, see the
@@ -128,6 +133,23 @@ targets that profile can use. No Temporal-specific role is required in the
 identity provider. Use the group value exactly as it appears in the access
 token; depending on the provider, that may be a name or an ID.
 
+## Token exchange
+
+With `auth.token_exchange`, users sign in through Temporal Cloud instead of the
+organization's identity provider, and the server calls Temporal as each user.
+It exchanges the user's access token for a Temporal token and makes each
+Temporal call with it, so Temporal checks the user's own permissions and the
+server holds no API key or certificate of its own.
+
+Contact your Temporal representative to set up token exchange for your account.
+[Registration](#registration) does not apply, and neither do profiles
+and rules, so the config has no `authorization` section. Every user can use
+every tool the server offers on every target, as far as their Temporal
+permissions allow. The [config reference](config.md#token_exchange) describes
+the token exchange fields, and the
+[token exchange example](../examples/http-token-exchange-config.yaml) shows a
+complete config.
+
 ## Interpreting Failures
 
 - **The identity provider rejects the token request:** the requested resource
@@ -155,6 +177,22 @@ token; depending on the provider, that may be a name or an ID.
 - **MCP authorization succeeds, Temporal denies the call:** the tool reports
   permission denied because the target credential lacks the required
   backend permission, such as Write for `start_workflow`.
+- **Temporal Cloud refuses the token exchange:** the tool returns
+  `permission_denied`, and the server log has Temporal Cloud's `error` and
+  `error_description`.
+- **Temporal Cloud rate-limits the token exchange (HTTP 429):** the tool
+  returns `rate_limited`, marked retryable, and the server log has the cause.
+- **The token exchange fails for another reason, such as a Temporal Cloud
+  outage:** the tool returns `temporal_unavailable`, marked retryable, and the
+  server log has the cause.
+- **The token exchange does not finish before the Temporal call times out:**
+  the tool returns `timeout`, marked retryable.
+- **A token exchange fails in `check_connection`:** instead of these codes, the
+  `server` stage fails, and its reason starts with the gRPC code, such as
+  `PermissionDenied` for a refused exchange.
+- **With token exchange, Temporal denies the call:** the tool reports permission
+  denied because the user lacks the required permission in Temporal, such as
+  Write for `start_workflow`.
 
 This fail-closed behavior lets identity, MCP policy, and Temporal permissions
 be tested separately.

@@ -1,7 +1,7 @@
 // Package temporal provides one Temporal client per target, plus a Cloud Ops API
-// client for each Temporal Cloud target with an API key, and limits the calls each
-// tool can make through them. Each call's API key comes from a credential that sees
-// the caller.
+// client for each Temporal Cloud target with an API key or token exchange, and limits
+// the calls each tool can make through them. Each call's API key or Temporal token
+// comes from a credential that sees the caller.
 package temporal
 
 import (
@@ -64,7 +64,7 @@ func WithPlaintextCloudOpsAPI(address string) Option {
 // "1.4.0 (transport=https; sso=true; issuer=id.example.com; credential=api_key)",
 // where transport is mcpTransport (stdio, http or https), sso and issuer come
 // from cfg.Auth with the issuer's host escaped by escapeIssuer, and credential is
-// api_key, mtls or none. The gRPC user agent starts with name, a slash and the
+// api_key, mtls, token_exchange or none. The gRPC user agent starts with name, a slash and the
 // client-version. The clients log to logger. It fails if a client certificate
 // cannot be loaded, if a target's address cannot be parsed, or if a Cloud Ops
 // API client cannot be created, and then closes the clients it created.
@@ -78,18 +78,24 @@ func NewClients(cfg *config.Config, mcpTransport, name, version string, logger *
 		issuer, _ := url.Parse(cfg.Auth.Issuer)
 		sso = "sso=true; issuer=" + escapeIssuer(issuer.Hostname())
 	}
+	var exchange credential
+	if cfg.TokenExchange() != nil {
+		exchange = exchangeCredential(identity.TokenExchange(cfg.Auth, logger))
+	}
 	c := &Clients{name: name, byName: map[string]client.Client{}, cloud: map[string]*cloudclient.Client{}}
 	var errs []error
 	for i, t := range cfg.Targets {
 		credentialMode := "none"
+		cred := apiKeyCredential(t.APIKey, logger)
 		switch {
 		case t.APIKey != nil:
 			credentialMode = "api_key"
 		case t.TLS != nil:
 			credentialMode = "mtls"
+		case exchange != nil:
+			credentialMode, cred = "token_exchange", exchange
 		}
 		clientVersion := fmt.Sprintf("%s (transport=%s; %s; credential=%s)", version, mcpTransport, sso, credentialMode)
-		cred := apiKeyCredential(t.APIKey, logger)
 		if t.TLS != nil {
 			if err := t.TLS.Check(logger); err != nil {
 				errs = append(errs, fmt.Errorf("targets[%d]: tls: %w", i, err))
@@ -144,7 +150,7 @@ func (c *Clients) Close() {
 	}
 }
 
-// A credential returns the API key for each Temporal call to target; caller is nil without auth.
+// A credential returns the API key or Temporal token for each Temporal call to target; caller is nil without auth.
 type credential func(ctx context.Context, caller *identity.Caller, target *config.Target) (string, error)
 
 func apiKeyCredential(k *config.Secret, logger *slog.Logger) credential {
@@ -158,6 +164,30 @@ func apiKeyCredential(k *config.Secret, logger *slog.Logger) credential {
 			return "", errors.New("this server's API key for the target could not be read; the cause is in this server's log")
 		}
 		return key, nil
+	}
+}
+
+// TokenExchangeFailed is the message of the error of a Temporal call whose caller's access token could not be
+// exchanged for a Temporal token.
+const TokenExchangeFailed = "your access token could not be exchanged for a Temporal token; the cause is in this server's log"
+
+func exchangeCredential(exchange func(context.Context, *identity.Caller) (string, error)) credential {
+	return func(ctx context.Context, caller *identity.Caller, _ *config.Target) (string, error) {
+		if caller == nil {
+			return "", errors.New("no caller whose access token could be exchanged for a Temporal token")
+		}
+		token, err := exchange(ctx, caller)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return "", status.FromContextError(ctx.Err()).Err()
+		case errors.As(err, new(identity.ExchangeRefusedError)):
+			return "", status.Error(codes.PermissionDenied, TokenExchangeFailed)
+		case errors.As(err, new(identity.ExchangeRateLimitedError)):
+			return "", status.Error(codes.ResourceExhausted, TokenExchangeFailed)
+		case err != nil:
+			return "", status.Error(codes.Unavailable, TokenExchangeFailed)
+		}
+		return token, nil
 	}
 }
 
@@ -209,7 +239,8 @@ func (c *Clients) Identity(ctx context.Context) string {
 	return c.name
 }
 
-// CloudOps returns the Temporal Cloud Ops API client for the target with the given name, or nil if the target is not on Temporal Cloud or has no API key.
+// CloudOps returns the Temporal Cloud Ops API client for the target with the given name, or nil if the target is not
+// on Temporal Cloud or has neither an API key nor token exchange.
 func (c *Clients) CloudOps(name string) cloudservice.CloudServiceClient {
 	ops, ok := c.cloud[name]
 	if !ok {
@@ -230,18 +261,23 @@ func IsCloud(t *config.Target) bool {
 	return strings.HasSuffix(host, ".tmprl.cloud") || strings.HasSuffix(host, ".api.temporal.io")
 }
 
-// cloudOpsClient returns a client for the Cloud Ops API that calls it with t's API key and the same limits and identity as t's Temporal client.
+// cloudOpsClient returns a client for the Cloud Ops API that calls it with cred and the same limits and identity as t's Temporal client.
 func cloudOpsClient(t config.Target, name, clientVersion string, cred credential, cloudOpsAddress string) (*cloudclient.Client, error) {
 	o := cloudclient.Options{
-		APIKeyReader: apiKeyReader(func(ctx context.Context) (string, error) {
-			return cred(ctx, identity.CallerFrom(ctx), &t)
-		}),
-		UserAgent: name + "/" + clientVersion,
+		APIKeyReader: apiKeyReader{},
+		UserAgent:    name + "/" + clientVersion,
 		// Its retries would hide a rate limit from the agent; the tools retry only an unavailable API themselves.
 		DisableRetry: true,
 		GRPCDialOptions: []grpc.DialOption{
 			grpc.WithUnaryInterceptor(restrictToTool(t.Name, t.Namespace)),
-			grpc.WithChainUnaryInterceptor(identify(name, clientVersion)),
+			// An APIKeyReader error reaches the tool as Unauthenticated, so cred runs here, where its error reaches the tool unchanged.
+			grpc.WithChainUnaryInterceptor(identify(name, clientVersion), func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				key, err := cred(ctx, identity.CallerFrom(ctx), &t)
+				if err != nil {
+					return err
+				}
+				return invoker(context.WithValue(ctx, credentialKey{}, key), method, req, reply, cc, opts...)
+			}),
 		},
 	}
 	if cloudOpsAddress != "" {
@@ -254,10 +290,13 @@ func cloudOpsClient(t config.Target, name, clientVersion string, cred credential
 	return c, nil
 }
 
-type apiKeyReader func(context.Context) (string, error)
+type credentialKey struct{}
 
-func (r apiKeyReader) GetAPIKey(ctx context.Context) (string, error) {
-	return r(ctx)
+type apiKeyReader struct{}
+
+func (apiKeyReader) GetAPIKey(ctx context.Context) (string, error) {
+	key, _ := ctx.Value(credentialKey{}).(string)
+	return key, nil
 }
 
 type toolKey struct{}

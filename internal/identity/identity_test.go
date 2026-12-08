@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log/slog"
@@ -258,7 +260,7 @@ func TestRequireToken(t *testing.T) {
 	}
 }
 
-func TestRequireTokenDiscoversIssuerOnUse(t *testing.T) {
+func TestDiscoversIssuerOnUse(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -287,6 +289,10 @@ func TestRequireTokenDiscoversIssuerOnUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	up := newIssuerOn(t, ln)
+	serveDiscovery := func(doc string) {
+		up.override(discoveryPath, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, doc) })
+	}
+	serveDiscovery(discovery("http://"+addr, "http://"+addr+keysPath))
 	if w := request(context.Background(), h, token(up)); w.Code != http.StatusInternalServerError || w.Body.String() != "cannot verify access tokens\n" {
 		t.Errorf("within the retry interval: status = %d, body %q; want 500", w.Code, w.Body)
 	}
@@ -300,6 +306,26 @@ func TestRequireTokenDiscoversIssuerOnUse(t *testing.T) {
 	}
 	if n := up.count(discoveryPath); n != 1 {
 		t.Errorf("discovery requests = %d, want 1", n)
+	}
+
+	t.Setenv("TOKEN_EXCHANGE_KEY", string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(newKey(t))})))
+	a := authConfig("http://" + addr)
+	a.TokenExchange = &config.TokenExchange{PrivateKey: config.Secret{Env: "TOKEN_EXCHANGE_KEY"}}
+	exchange := TokenExchange(a, slog.New(slog.DiscardHandler))
+	up.override("/token", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"access_token":"temporal-token"}`) })
+	caller := &Caller{AccessToken: token(up)}
+	for _, doc := range []string{
+		discovery("http://"+addr, "http://"+addr+keysPath),
+		fmt.Sprintf(`{"issuer":%q,"jwks_uri":%q,"token_endpoint":"/token"}`, "http://"+addr, "http://"+addr+keysPath),
+	} {
+		serveDiscovery(doc)
+		if _, err := exchange(context.Background(), caller); err == nil || !strings.Contains(err.Error(), "token_endpoint") {
+			t.Errorf("discovery document %s: exchange error = %v, want one about its token_endpoint", doc, err)
+		}
+	}
+	up.override(discoveryPath, nil)
+	if got, err := exchange(context.Background(), caller); got != "temporal-token" || err != nil {
+		t.Errorf("fixed discovery document: exchange = %q, %v; want %q", got, err, "temporal-token")
 	}
 }
 
@@ -642,20 +668,26 @@ func TestRequireTokenWithScopes(t *testing.T) {
 
 func TestRequireTokenClockSkew(t *testing.T) {
 	idp := newIssuer(t)
-	a := authConfig(idp.URL)
 	now := time.Now()
 	tests := []struct {
 		name, claim string
 		at          time.Time
 		want        int
+		exchange    bool
 	}{
-		{"expired within leeway", "exp", now.Add(-30 * time.Second), http.StatusOK},
-		{"expired beyond leeway", "exp", now.Add(-75 * time.Second), http.StatusUnauthorized},
-		{"not yet valid within leeway", "nbf", now.Add(30 * time.Second), http.StatusOK},
-		{"not yet valid beyond leeway", "nbf", now.Add(75 * time.Second), http.StatusUnauthorized},
+		{"expired within leeway", "exp", now.Add(-30 * time.Second), http.StatusOK, false},
+		{"expired beyond leeway", "exp", now.Add(-75 * time.Second), http.StatusUnauthorized, false},
+		{"not yet valid within leeway", "nbf", now.Add(30 * time.Second), http.StatusOK, false},
+		{"not yet valid beyond leeway", "nbf", now.Add(75 * time.Second), http.StatusUnauthorized, false},
+		{"expired within leeway, with token exchange", "exp", now.Add(-30 * time.Second), http.StatusUnauthorized, true},
+		{"not yet valid within leeway, with token exchange", "nbf", now.Add(30 * time.Second), http.StatusOK, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			a := authConfig(idp.URL)
+			if tt.exchange {
+				a.TokenExchange = &config.TokenExchange{}
+			}
 			claims := idp.claims()
 			claims[tt.claim] = tt.at.Unix()
 			if w, _, _ := serve(a, idp.sign(t, claims)); w.Code != tt.want {

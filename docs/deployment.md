@@ -22,6 +22,18 @@ configure OIDC authentication and authorization and expose the MCP endpoint
 only over HTTPS through the organization's approved internal access path. Do
 not expose plain HTTP on the network.
 
+With Temporal Cloud namespaces, a centrally hosted server can instead use
+[token exchange](identity-and-access.md#token-exchange), where users sign in
+through Temporal Cloud and the server calls Temporal as each of them, so
+Temporal checks each user's own permissions. The target credentials,
+identity-provider registration, and profiles and rules that this guide
+describes then do not apply, the config has no issuer, and access tokens carry
+Temporal Cloud's `https://login.tmprl.cloud/` in their `iss` claim. On
+[Kubernetes](#kubernetes), the `auth.token_exchange` private key goes in a
+Secret in place of the target credentials. The
+[token exchange example](../examples/http-token-exchange-config.yaml) shows a
+complete config.
+
 Follow your coding agent's instructions for adding an MCP server. For a
 centrally hosted deployment, add the HTTPS URL ending in `/mcp` and sign in. For
 stdio, configure the agent to launch `temporal-mcp --stdio --config <path>`.
@@ -203,8 +215,9 @@ require a restart to change.
 - **A tool is visible but a target is not:** confirm that the matched profile
   grants that tool on that target's configured name.
 - **`check_connection` fails:** check network reachability, the target address
-  and namespace, and the server-held API key or mTLS certificate. User SSO does
-  not authenticate this hop.
+  and namespace, and the server-held API key or mTLS certificate or, with token
+  exchange, the user's own Temporal permissions. Without token exchange, user
+  SSO does not authenticate this hop.
 - **Certificate rotation appears ineffective:** existing connections may still
   use the old certificate; ensure the remote service accepts the new one and
   establish a new connection.
@@ -219,6 +232,7 @@ require a restart to change.
 - An MCP client obtains an **access token**, not an ID token, whose `iss` and
   `aud` match the server config.
 - Users with different claims see exactly the intended tools and targets.
-- `check_connection` succeeds for every target a user is allowed to see.
+- `check_connection` succeeds for every target a user is allowed to see or, with
+  token exchange, has Temporal permissions on.
 - Audit records identify the token issuer, subject, tool, target, and outcome.
 - Payloads are omitted, passed through, or decoded as intended.

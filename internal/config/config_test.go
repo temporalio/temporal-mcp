@@ -1,6 +1,10 @@
 package config
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -287,16 +291,27 @@ func TestCheckSecrets(t *testing.T) {
 			"none":  {},
 			"valid": {AuthorizationHeader: &Secret{File: valid}},
 		},
+		Auth: &Auth{TokenExchange: &TokenExchange{PrivateKey: Secret{File: valid}}},
 	}
 	want := "targets[0]: api_key: open " + missing + ": no such file or directory\n" +
 		"targets[1]: api_key: environment variable TEMPORAL_MCP_TEST_UNSET_SECRET is unset or empty\n" +
-		`codecs: "empty": authorization_header: ` + empty + " is empty"
+		`codecs: "empty": authorization_header: ` + empty + " is empty\n" +
+		"auth: token_exchange: private_key: not a PEM RSA private key"
 	if err := cfg.CheckSecrets(); err == nil || err.Error() != want {
 		t.Errorf("CheckSecrets = %v, want %q", err, want)
 	}
 
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs1 := filepath.Join(dir, "client.key")
+	if err := os.WriteFile(pkcs1, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg.Targets = cfg.Targets[2:]
 	delete(cfg.Codecs, "empty")
+	cfg.Auth.TokenExchange.PrivateKey.File = pkcs1
 	if err := cfg.CheckSecrets(); err != nil {
 		t.Errorf("CheckSecrets of readable secrets = %v, want no error", err)
 	}
@@ -725,6 +740,31 @@ func TestParseInvalid(t *testing.T) {
 			name: "auth without authorization",
 			yaml: "listen: 127.0.0.1:8080\n" + validTargets + "auth:\n  resource: https://mcp.example.com/mcp\n  issuer: https://idp.example.com\n  audience: a\n",
 			want: []string{"authorization: required with an auth section"},
+		},
+		{
+			name: "token exchange with issuer, authorization, target credentials and blank fields",
+			yaml: "listen: 127.0.0.1:8080\n" + validTargets + `  - {name: a, description: x, address: a:7233, namespace: a, api_key: {env: A_KEY}}
+  - {name: b, description: x, address: b:7233, namespace: b, tls: {cert_file: b.crt, key_file: b.key}}
+auth:
+  resource: https://mcp.example.com/mcp
+  issuer: https://login.tmprl.cloud/
+  audience: a
+  token_exchange: {client_id: " ", private_key: {}, audience: ""}
+` + validAuthorization,
+			want: []string{
+				"auth: issuer: not allowed with auth: token_exchange",
+				"targets[1]: api_key and tls are not allowed with auth: token_exchange",
+				"targets[2]: api_key and tls are not allowed with auth: token_exchange",
+				"auth: token_exchange: client_id is required",
+				"auth: token_exchange: audience is required",
+				"auth: token_exchange: private_key: exactly one of env or file is required",
+				"authorization: not allowed with auth: token_exchange",
+			},
+		},
+		{
+			name: "token exchange with no value",
+			yaml: "listen: 127.0.0.1:8080\n" + validTargets + "auth:\n  resource: https://mcp.example.com/mcp\n  audience: a\n  token_exchange:\n",
+			want: []string{"auth: token_exchange: client_id is required", "auth: token_exchange: audience is required", "auth: token_exchange: private_key: exactly one of env or file is required"},
 		},
 		{
 			name: "authorization without auth",

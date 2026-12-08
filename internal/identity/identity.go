@@ -268,10 +268,11 @@ type issuer struct {
 	keys         []jose.JSONWebKey
 	fetched      time.Time
 	// exact makes a token expire at its exp, with none of the leeway that nbf and iat keep.
-	exact bool
+	exact           bool
+	requireTokenURL bool
 }
 
-// discover returns the issuer's jwks_uri and its token_endpoint, which may be empty.
+// discover returns the issuer's jwks_uri and its token_endpoint, which may be empty or invalid without requireTokenURL.
 func (i *issuer) discover(ctx context.Context) (jwksURL, tokenURL string, err error) {
 	i.mu.Lock()
 	if i.jwksURL != "" {
@@ -309,6 +310,11 @@ func (i *issuer) discoverEndpoints() error {
 	}
 	if err := i.checkEndpoint("jwks_uri", meta.JWKSURL); err != nil {
 		return err
+	}
+	if i.requireTokenURL {
+		if err := i.checkEndpoint("token_endpoint", meta.TokenURL); err != nil {
+			return err
+		}
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()

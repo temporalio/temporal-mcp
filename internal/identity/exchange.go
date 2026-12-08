@@ -44,13 +44,11 @@ type ExchangeRateLimitedError struct{ error }
 // ExchangeRefusedErrors when the issuer refuses the exchange and ExchangeRateLimitedErrors when it rate-limits it.
 func TokenExchange(a *config.Auth, logger *slog.Logger) func(ctx context.Context, caller *Caller) (string, error) {
 	iss := issuerFor(a, logger)
+	iss.requireTokenURL = true
 	e := a.TokenExchange
 	exchange := func(ctx context.Context, accessToken string) (string, time.Duration, error) {
 		_, tokenURL, err := iss.discover(ctx)
 		if err != nil {
-			return "", 0, err
-		}
-		if err := iss.checkEndpoint("token_endpoint", tokenURL); err != nil {
 			return "", 0, err
 		}
 		assertion, err := clientAssertion(e, a.Issuer)

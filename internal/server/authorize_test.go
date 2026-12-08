@@ -740,17 +740,20 @@ targets:
     workflows: [{type: OrderBackfillWorkflow, task_queue: orders}]
 auth:
   resource: https://mcp.example.com/mcp
-  issuer: %q
   audience: operator
   required_scopes: [temporal.read]
   token_exchange:
     client_id: temporal-mcp
     private_key: {file: %q}
     audience: temporal
-`, selfHosted.Addr(), issuer, keyPath), "")
+`, selfHosted.Addr(), keyPath), "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if want := "https://login.tmprl.cloud/"; cfg.Auth.Issuer != want {
+		t.Errorf("issuer = %q, want %q", cfg.Auth.Issuer, want)
+	}
+	cfg.Auth.Issuer = issuer
 	logs, err := os.Create(filepath.Join(dir, "error.log"))
 	if err != nil {
 		t.Fatal(err)

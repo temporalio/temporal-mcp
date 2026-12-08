@@ -123,7 +123,8 @@ type Rule struct {
 type Auth struct {
 	// Resource is the URL at which clients reach this server's MCP endpoint.
 	Resource string `yaml:"resource"`
-	// Issuer is the exact iss claim of the identity provider's tokens.
+	// Issuer is the exact iss claim of the identity provider's tokens. With TokenExchange, the config must not set it,
+	// and Parse sets it to Temporal Cloud's issuer.
 	Issuer string `yaml:"issuer"`
 	// Audience must identify this server's API, never the client app, whose ID tokens carry the client's aud.
 	Audience string `yaml:"audience"`
@@ -137,6 +138,8 @@ type Auth struct {
 	// which it connects to every target with, so that Temporal checks the caller's own permissions.
 	TokenExchange *TokenExchange `yaml:"token_exchange"`
 }
+
+const temporalCloudIssuer = "https://login.tmprl.cloud/"
 
 // TokenExchange is how the server exchanges a caller's access token for a Temporal token (RFC 8693),
 // authenticating to the identity provider with a private key JWT (RFC 7523).
@@ -923,6 +926,12 @@ func validPort(s string) bool {
 
 func (a *Auth) validate() []error {
 	var errs []error
+	if a.TokenExchange != nil {
+		if a.Issuer != "" {
+			errs = append(errs, errors.New("auth: issuer: not allowed with auth: token_exchange, which always uses Temporal Cloud's issuer "+temporalCloudIssuer))
+		}
+		a.Issuer = temporalCloudIssuer
+	}
 	if err := validateURL("auth: resource", a.Resource, false, false); err != nil {
 		errs = append(errs, err)
 	}

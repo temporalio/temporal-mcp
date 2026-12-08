@@ -742,16 +742,17 @@ func TestParseInvalid(t *testing.T) {
 			want: []string{"authorization: required with an auth section"},
 		},
 		{
-			name: "token exchange with authorization, target credentials and blank fields",
+			name: "token exchange with issuer, authorization, target credentials and blank fields",
 			yaml: "listen: 127.0.0.1:8080\n" + validTargets + `  - {name: a, description: x, address: a:7233, namespace: a, api_key: {env: A_KEY}}
   - {name: b, description: x, address: b:7233, namespace: b, tls: {cert_file: b.crt, key_file: b.key}}
 auth:
   resource: https://mcp.example.com/mcp
-  issuer: https://idp.example.com
+  issuer: https://login.tmprl.cloud/
   audience: a
   token_exchange: {client_id: " ", private_key: {}, audience: ""}
 ` + validAuthorization,
 			want: []string{
+				"auth: issuer: not allowed with auth: token_exchange",
 				"targets[1]: api_key and tls are not allowed with auth: token_exchange",
 				"targets[2]: api_key and tls are not allowed with auth: token_exchange",
 				"auth: token_exchange: client_id is required",
@@ -762,7 +763,7 @@ auth:
 		},
 		{
 			name: "token exchange with no value",
-			yaml: "listen: 127.0.0.1:8080\n" + validTargets + "auth:\n  resource: https://mcp.example.com/mcp\n  issuer: https://idp.example.com\n  audience: a\n  token_exchange:\n",
+			yaml: "listen: 127.0.0.1:8080\n" + validTargets + "auth:\n  resource: https://mcp.example.com/mcp\n  audience: a\n  token_exchange:\n",
 			want: []string{"auth: token_exchange: client_id is required", "auth: token_exchange: audience is required", "auth: token_exchange: private_key: exactly one of env or file is required"},
 		},
 		{

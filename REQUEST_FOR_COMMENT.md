@@ -9,7 +9,7 @@ An open-source MCP server that gives your AI agents governed access to Temporal 
 
 When something breaks in production, the first questions tend to be the same. Why did this workflow fail? Why is this run stuck? Did the last deploy cause non-determinism errors? Which workflows did the incident affect? With this server, an agent in Claude Code, Cursor, Codex, or your own tooling can look up workflows, search and count them by status or search attribute, and read failure details. The server can use your organizational SSO and doesn’t require distributing Temporal keys or certificates to end users.
 
-Using the MCP server, agents never hold production credentials. The server connects with one service account, read-only unless you choose to allow agents to start workflows, and your internal identity provider decides who can use which tools on which namespaces. Or, with token exchange, users sign in through Temporal Cloud's own sign-in and the server calls Temporal as each of them, so Temporal checks their own permissions. It also supports codec decryption for encrypted payloads.
+Using the MCP server, agents never hold production credentials. The server connects with one service account, read-only unless you choose to allow agents to start workflows, and your internal identity provider decides who can use which tools on which namespaces. Users can instead sign in through Temporal Cloud, and the server then calls Temporal as each of them, so Temporal checks their own permissions and you need neither the service account (step 2) nor the identity provider registration (step 3). It also supports codec decryption for encrypted payloads. To set up sign-in through Temporal Cloud for your account, contact your Temporal account team.
 
 ## Become a design partner
 
@@ -44,7 +44,7 @@ To upgrade, replace the binary with a newer release and restart it. The server i
 
 ### 2. Give the server a Temporal service account
 
-The server connects to Temporal as its own identity, not as the person using the agent. It can authenticate with either an API key or an mTLS client certificate. With token exchange, it instead calls Temporal as the person using the agent and needs no service account. The MCP server keeps its own auditable logs.
+The server connects to Temporal as its own identity, not as the person using the agent. It can authenticate with either an API key or an mTLS client certificate. The MCP server keeps its own auditable logs.
 
 1. Create a service account for the server in Temporal Cloud.
 2. Give it Read permission on each Namespace you list as a target, or Write where agents may start workflows.
@@ -53,8 +53,8 @@ The server connects to Temporal as its own identity, not as the person using the
 
 A few things to know about this architectural model:
 
-- Without token exchange, Temporal's own audit log shows every call as coming from the service account. To see more details about the caller, use the MCP server's audit log (step 4), which records the signed-in user.
-- Without token exchange, the service account sets an upper limit on what the server can do. The MCP server’s group-based access configuration can narrow that further for each group of human users and their agents.
+- Temporal's own audit log shows every call as coming from the service account. To see more details about the caller, use the MCP server's audit log (step 4), which records the signed-in user.
+- The service account sets an upper limit on what the server can do. The MCP server’s group-based access configuration can narrow that further for each group of human users and their agents.
 - API keys and certificates both expire, so plan for rotation.
 
 ### 3. Register the server in your identity provider

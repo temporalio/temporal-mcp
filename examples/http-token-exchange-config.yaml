@@ -1,6 +1,7 @@
-# HTTPS with auth and token exchange, for a shared deployment: the server
-# exchanges each caller's access token at the identity provider for a Temporal
-# token, so Temporal checks each caller's own permissions.
+# HTTPS with auth and token exchange, for a shared deployment: users sign in
+# through Temporal Cloud's identity provider, and the server exchanges each
+# caller's access token there for a Temporal token, so Temporal checks each
+# caller's own permissions.
 # See docs/config.md#token_exchange.
 listen: 0.0.0.0:8443
 listen_tls:
@@ -10,22 +11,22 @@ listen_tls:
 auth:
   # Where MCP clients reach this server.
   resource: https://temporal-mcp.example.com/mcp
-  issuer: https://login.example.com/
+  # No issuer, since token exchange always uses Temporal Cloud's issuer, https://login.tmprl.cloud/.
   # Identifies this server as an API, never the app users sign in with.
   audience: https://temporal-mcp.example.com/mcp
-  # The scope you gave this server's API, as access tokens carry it in their scope or scp claim.
+  # The scope every access token for this server carries in its scope or scp claim.
   required_scopes: [temporal.read]
   token_exchange:
     # This server's client at the identity provider, which authenticates with a private key JWT.
     client_id: pZ7qL2wN9xR4tV6yB3mK8cF1hJ5sD0gA
     private_key: {file: /etc/temporal-mcp/token-exchange.key}
-    # The identifier the identity provider gives Temporal, which the Temporal tokens are for.
+    # Identifies Temporal as the service the Temporal tokens are for.
     audience: https://temporal.example.com
 
 # Lets every caller start the targets' workflows, where Temporal lets them.
 allow_writes: true
 
-# No api_key or tls: the server calls each target with the caller's Temporal token.
+# The targets have no api_key or tls, since the server calls each one with the caller's Temporal token.
 targets:
   - name: payments-prod
     description: Production namespace of the payments service.

@@ -45,6 +45,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
@@ -710,8 +711,8 @@ func TestTokenExchange(t *testing.T) {
 	alice, erin = sign(map[string]any{}), sign(map[string]any{"email": "erin@acme.example"})
 	bob, carol, dave = sign(map[string]any{"email": "bob@acme.example"}), sign(map[string]any{"email": "carol@acme.example"}), sign(map[string]any{"email": "dave@acme.example"})
 
-	// One Temporal server stands for every namespace. Its certificate names *.acct1.tmprl.cloud and 127.0.0.1 but not
-	// localhost, where the server dials it, so a namespace's TLS handshake must ask for its own endpoint's host.
+	// One Temporal server at 127.0.0.1 stands for every namespace, and it checks that each namespace's TLS handshake asks
+	// for the namespace's own endpoint's host.
 	cert, certPEM, keyPEM := newCertificate(t, "*.acct1.tmprl.cloud")
 	serverCert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
@@ -735,6 +736,10 @@ func TestTokenExchange(t *testing.T) {
 				namespace = r.GetNamespace()
 			}
 			token := strings.Join(md.Get("authorization"), ",")
+			p, _ := peer.FromContext(ctx)
+			if name := p.AuthInfo.(credentials.TLSInfo).State.ServerName; namespace != "" && name != namespace+".tmprl.cloud" {
+				t.Errorf("%s: TLS server name = %q, want %q", namespace, name, namespace+".tmprl.cloud")
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			rpcs = append(rpcs, fmt.Sprintf("%s %s %s %s", info.FullMethod[strings.LastIndex(info.FullMethod, "/")+1:], namespace, token, strings.Join(md.Get("client-version"), ",")))
@@ -749,7 +754,7 @@ func TestTokenExchange(t *testing.T) {
 			}
 			return handler(ctx, req)
 		}))
-	local := fmt.Sprintf("localhost:%d", frontend.Addr().(*net.TCPAddr).Port)
+	local := frontend.Addr().String()
 	closed := listen(t)
 	closed.Close()
 	// Every namespace's own endpoint is the fake server, except orders.acct1's, so only its address reaches the server.

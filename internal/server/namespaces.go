@@ -87,6 +87,9 @@ func readableNamespaces(ctx context.Context, sn *snapshot, logger *slog.Logger) 
 		wg.Go(func() {
 			seats <- struct{}{}
 			defer func() { <-seats }()
+			// A client that sn.clients doesn't keep closes once its describe returns, not once the listing does.
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
 			// The middleware recovers panics only on the handler's own goroutine.
 			defer func() {
 				if r := recover(); r != nil {

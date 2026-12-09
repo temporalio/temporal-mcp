@@ -653,9 +653,9 @@ func TestTokenExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 	var (
-		mu                                    sync.Mutex
-		exchanges                             int
-		issuer, alice, erin, bob, carol, dave string
+		mu                                           sync.Mutex
+		exchanges, frankExchanges                    int
+		issuer, alice, erin, bob, carol, dave, frank string
 	)
 	issuer, sign := newTestIssuer(t, func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -691,12 +691,24 @@ func TestTokenExchange(t *testing.T) {
 		}
 		mu.Lock()
 		exchanges++
+		if subject == frank {
+			frankExchanges++
+		}
+		frankExchange := frankExchanges
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch subject {
 		case alice, erin:
 			name := map[string]string{alice: "alice", erin: "erin"}[subject]
 			fmt.Fprintf(w, `{"access_token":"%s-temporal-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`, name)
+		case frank:
+			// Without expires_in no token is reused, so one exchange succeeds for each of the fake's 4 GetNamespaces pages.
+			if frankExchange <= 4 {
+				io.WriteString(w, `{"access_token":"frank-temporal-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer"}`)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"invalid_grant","error_description":"subject token expired"}`)
 		case bob:
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":"invalid_grant","error_description":"user is not a member of the Temporal account","detail":"raw-body-marker"}`)
@@ -705,10 +717,10 @@ func TestTokenExchange(t *testing.T) {
 		case dave:
 			w.WriteHeader(http.StatusTooManyRequests)
 		default:
-			t.Errorf("subject_token = %q, want the access token of alice, erin, bob, carol or dave", subject)
+			t.Errorf("subject_token = %q, want the access token of alice, erin, frank, bob, carol or dave", subject)
 		}
 	})
-	alice, erin = sign(map[string]any{}), sign(map[string]any{"email": "erin@acme.example"})
+	alice, erin, frank = sign(map[string]any{}), sign(map[string]any{"email": "erin@acme.example"}), sign(map[string]any{"email": "frank@acme.example"})
 	bob, carol, dave = sign(map[string]any{"email": "bob@acme.example"}), sign(map[string]any{"email": "carol@acme.example"}), sign(map[string]any{"email": "dave@acme.example"})
 
 	// One Temporal server at 127.0.0.1 stands for every namespace, and it checks that each namespace's TLS handshake asks
@@ -1091,9 +1103,19 @@ namespaces:
 			}
 		}
 	}
+	// The provider refuses frank's exchange once GetNamespaces has listed the namespaces, which fails the whole call.
+	exchangeRefused := map[string]any{"code": "permission_denied", "message": "your access token could not be exchanged for a Temporal token; the cause is in this server's log", "retryable": false}
+	if got := errorContent(t, call(connectAs(frank), "list_available_targets", nil)); !reflect.DeepEqual(got, exchangeRefused) {
+		t.Errorf("list_available_targets when an exchange for DescribeNamespace is refused = %v, want %v", got, exchangeRefused)
+	}
+	// Each of the 4 DescribeNamespace calls may start a refused exchange before the first refusal stops the others.
 	mu.Lock()
-	if want := 1 + 1 + 2 + 2*(1+len(retryDelays)) + 2; exchanges != want {
-		t.Errorf("%d exchanges, want %d: one each for alice and erin, whose tokens are reused, and one for each call by bob and dave and attempt by carol", exchanges, want)
+	refused := frankExchanges - 4
+	if refused < 1 || refused > 4 {
+		t.Errorf("%d refused exchanges for frank, want 1 to 4", refused)
+	}
+	if want := 1 + 1 + 2 + 2*(1+len(retryDelays)) + 2 + 4 + refused; exchanges != want {
+		t.Errorf("%d exchanges, want %d: one each for alice and erin, whose tokens are reused, one for each call by bob and dave and attempt by carol, and frank's", exchanges, want)
 	}
 	mu.Unlock()
 	log, err := os.ReadFile(logs.Name())

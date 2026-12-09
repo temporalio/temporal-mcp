@@ -67,9 +67,10 @@ func namespaceTarget(cfg *config.Config, id string) config.Target {
 }
 
 // readableNamespaces returns the namespaces that listNamespaces returns, less those whose DescribeNamespace call fails.
-// It logs each failure other than a denial, and returns the first as a toolError that names its namespace. Its error is
-// that of GetNamespaces, or ctx's if ctx is done once the DescribeNamespace calls return, in which case it logs
-// nothing.
+// It logs each failure other than a denial, and returns the first as a toolError that names its namespace. Its error,
+// with which it logs nothing, is that of GetNamespaces, ctx's if ctx is done once the DescribeNamespace calls return, or
+// else that of a DescribeNamespace call for which the caller's access token could not be exchanged. That failure is the
+// caller's and not the namespace's, so it also stops the other calls.
 func readableNamespaces(ctx context.Context, sn *snapshot, logger *slog.Logger) ([]config.Target, *toolError, error) {
 	listed, err := listNamespaces(ctx, sn)
 	if err != nil {
@@ -80,6 +81,8 @@ func readableNamespaces(ctx context.Context, sn *snapshot, logger *slog.Logger) 
 		names[i] = t.Name
 	}
 	ctx = temporal.WithTool(ctx, "list_available_targets", listAvailableTargetsRPCs, names)
+	describes, stop := context.WithCancel(ctx)
+	defer stop()
 	errs := make([]error, len(listed))
 	var wg sync.WaitGroup
 	seats := make(chan struct{}, maxConcurrentDescribes)
@@ -88,7 +91,7 @@ func readableNamespaces(ctx context.Context, sn *snapshot, logger *slog.Logger) 
 			seats <- struct{}{}
 			defer func() { <-seats }()
 			// A client that sn.clients doesn't keep closes once its describe returns, not once the listing does.
-			ctx, cancel := context.WithCancel(ctx)
+			ctx, cancel := context.WithCancel(describes)
 			defer cancel()
 			// The middleware recovers panics only on the handler's own goroutine.
 			defer func() {
@@ -102,12 +105,17 @@ func readableNamespaces(ctx context.Context, sn *snapshot, logger *slog.Logger) 
 				errs[i] = temporalError(err, t, &peer.Peer{}, temporalServer)
 				return
 			}
-			errs[i] = describeNamespace(ctx, clients.Client(t.Name), t)
+			if errs[i] = describeNamespace(ctx, clients.Client(t.Name), t); exchangeFailed(errs[i]) {
+				stop()
+			}
 		})
 	}
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
+	}
+	if i := slices.IndexFunc(errs, exchangeFailed); i >= 0 {
+		return nil, nil, errs[i]
 	}
 	var readable []config.Target
 	var first *toolError
@@ -155,6 +163,13 @@ func listNamespaces(ctx context.Context, sn *snapshot) ([]config.Target, error) 
 		}
 		req.PageToken = resp.GetNextPageToken()
 	}
+}
+
+// exchangeFailed reports whether err is the tool error of a call for which the caller's access token could not be
+// exchanged for a Temporal token.
+func exchangeFailed(err error) bool {
+	var te *toolError
+	return errors.As(err, &te) && te.Message == temporal.TokenExchangeFailed
 }
 
 func describeNamespace(ctx context.Context, cl client.Client, t *config.Target) error {

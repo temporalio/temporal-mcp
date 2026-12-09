@@ -147,11 +147,11 @@ func scopesSupported(a *config.Auth) []string {
 // instead, whether that last fetch succeeded or failed. Response bodies are
 // fixed ("no bearer token", "invalid token", "insufficient scope", "cannot
 // verify access tokens"); the reason for a rejected token or a 500 goes to
-// logger. A token stays valid for a minute past its exp, for clock skew, except
-// with a's TokenExchange, where it is rejected at its exp so that its client
-// refreshes it before the server exchanges it.
-func RequireToken(a *config.Auth, logger *slog.Logger, next http.Handler) http.Handler {
-	verify := newVerifier(a, logger)
+// logger. A token stays valid for a minute past its exp, for clock skew, unless
+// exactExpiry is set, as with token exchange, where it is rejected at its exp so
+// that its client refreshes it before the server exchanges it.
+func RequireToken(a *config.Auth, exactExpiry bool, logger *slog.Logger, next http.Handler) http.Handler {
+	verify := newVerifier(a, exactExpiry, logger)
 	opts := &auth.RequireBearerTokenOptions{ClockSkew: jwt.DefaultLeeway}
 	header := fmt.Sprintf("Bearer resource_metadata=%q, scope=%q", metadataURL(a.Resource), strings.Join(scopesSupported(a), " "))
 	unwrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -567,13 +567,13 @@ func issuerFor(a *config.Auth, logger *slog.Logger) *issuer {
 	return &issuer{url: a.Issuer, loopback: err == nil && config.LoopbackHost(u.Hostname()), logger: logger}
 }
 
-func newVerifier(a *config.Auth, logger *slog.Logger) auth.TokenVerifier {
+func newVerifier(a *config.Auth, exactExpiry bool, logger *slog.Logger) auth.TokenVerifier {
 	algs := make([]string, len(signingAlgorithms))
 	for k, alg := range signingAlgorithms {
 		algs[k] = string(alg)
 	}
 	iss := issuerFor(a, logger)
-	iss.exact = a.TokenExchange != nil
+	iss.exact = exactExpiry
 	iss.verifyConfig = &oidc.Config{ClientID: a.Audience, SupportedSigningAlgs: algs, SkipExpiryCheck: true}
 	return func(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
 		jws, err := parse(token, iss.url)

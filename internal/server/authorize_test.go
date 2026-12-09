@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +39,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/cloud-sdk/api/cloudservice/v1"
+	namespacepb "go.temporal.io/cloud-sdk/api/namespace/v1"
+	resourcepb "go.temporal.io/cloud-sdk/api/resource/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -649,9 +652,9 @@ func TestTokenExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 	var (
-		mu                              sync.Mutex
-		exchanges                       int
-		issuer, alice, bob, carol, dave string
+		mu                                    sync.Mutex
+		exchanges                             int
+		issuer, alice, erin, bob, carol, dave string
 	)
 	issuer, sign := newTestIssuer(t, func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -665,7 +668,7 @@ func TestTokenExchange(t *testing.T) {
 			"grant_type":            {"urn:ietf:params:oauth:grant-type:token-exchange"},
 			"subject_token_type":    {"urn:ietf:params:oauth:token-type:access_token"},
 			"requested_token_type":  {"urn:ietf:params:oauth:token-type:access_token"},
-			"audience":              {"temporal"},
+			"audience":              {"https://saas-api.tmprl.cloud"},
 			"client_id":             {"temporal-mcp"},
 			"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
 		}); !reflect.DeepEqual(form, want) {
@@ -687,12 +690,12 @@ func TestTokenExchange(t *testing.T) {
 		}
 		mu.Lock()
 		exchanges++
-		n := exchanges
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch subject {
-		case alice:
-			fmt.Fprintf(w, `{"access_token":"temporal-token-%d","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`, n)
+		case alice, erin:
+			name := map[string]string{alice: "alice", erin: "erin"}[subject]
+			fmt.Fprintf(w, `{"access_token":"%s-temporal-token","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`, name)
 		case bob:
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":"invalid_grant","error_description":"user is not a member of the Temporal account","detail":"raw-body-marker"}`)
@@ -701,52 +704,117 @@ func TestTokenExchange(t *testing.T) {
 		case dave:
 			w.WriteHeader(http.StatusTooManyRequests)
 		default:
-			t.Errorf("subject_token = %q, want alice's, bob's, carol's or dave's access token", subject)
+			t.Errorf("subject_token = %q, want the access token of alice, erin, bob, carol or dave", subject)
 		}
 	})
-	alice, bob, carol, dave = sign(map[string]any{}), sign(map[string]any{"email": "bob@acme.example"}), sign(map[string]any{"email": "carol@acme.example"}), sign(map[string]any{"email": "dave@acme.example"})
+	alice, erin = sign(map[string]any{}), sign(map[string]any{"email": "erin@acme.example"})
+	bob, carol, dave = sign(map[string]any{"email": "bob@acme.example"}), sign(map[string]any{"email": "carol@acme.example"}), sign(map[string]any{"email": "dave@acme.example"})
 
-	cert, certPEM, keyPEM := newCertificate(t, "self-hosted")
+	// One Temporal server stands for every namespace. Its certificate names *.acct1.tmprl.cloud and 127.0.0.1 but not
+	// localhost, where the server dials it, so a namespace's TLS handshake must ask for its own endpoint's host.
+	cert, certPEM, keyPEM := newCertificate(t, "*.acct1.tmprl.cloud")
 	serverCert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rpcs []string
-	selfHosted := listen(t)
-	serve(t, selfHosted, fakeWorkflowService{}, grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{serverCert}})),
-		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	var rpcs, ids []string
+	flakyUp := false
+	serverCtx, shutdownServer := context.WithCancel(t.Context())
+	var shutdownDuringDescribe atomic.Bool
+	frontend := listen(t)
+	serve(t, frontend, fakeWorkflowService{}, grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{serverCert}})),
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if info.FullMethod == workflowservice.WorkflowService_DescribeNamespace_FullMethodName && shutdownDuringDescribe.CompareAndSwap(true, false) {
+				shutdownServer()
+				<-ctx.Done()
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
 			md, _ := metadata.FromIncomingContext(ctx)
+			namespace := ""
+			if r, ok := req.(interface{ GetNamespace() string }); ok {
+				namespace = r.GetNamespace()
+			}
+			token := strings.Join(md.Get("authorization"), ",")
 			mu.Lock()
-			rpcs = append(rpcs, strings.Join(md.Get("authorization"), ",")+" "+strings.Join(md.Get("client-version"), ","))
-			mu.Unlock()
+			defer mu.Unlock()
+			rpcs = append(rpcs, fmt.Sprintf("%s %s %s %s", info.FullMethod[strings.LastIndex(info.FullMethod, "/")+1:], namespace, token, strings.Join(md.Get("client-version"), ",")))
+			ids = append(ids, strings.Join(md.Get(temporal.ToolCallIDHeader), ","))
+			switch {
+			case namespace != "" && (token != "Bearer alice-temporal-token" || namespace == "billing.acct1"):
+				return nil, status.Error(codes.PermissionDenied, "no read access")
+			case info.FullMethod == workflowservice.WorkflowService_DescribeNamespace_FullMethodName && namespace == "flaky.acct1" && !flakyUp:
+				return nil, status.Error(codes.Unavailable, "flaky is down")
+			case info.FullMethod == workflowservice.WorkflowService_CountWorkflowExecutions_FullMethodName:
+				return &workflowservice.CountWorkflowExecutionsResponse{Count: 1}, nil
+			}
 			return handler(ctx, req)
 		}))
-	cloud := &fakeCloudService{}
+	local := fmt.Sprintf("localhost:%d", frontend.Addr().(*net.TCPAddr).Port)
+	closed := listen(t)
+	closed.Close()
+	// Every namespace's own endpoint is the fake server, except orders.acct1's, so only its address reaches the server.
+	t.Cleanup(func() { namespaceAddress = func(id string) string { return id + ".tmprl.cloud:7233" } })
+	namespaceAddress = func(id string) string {
+		if id == "orders.acct1" {
+			return closed.Addr().String()
+		}
+		return local
+	}
+	namespace := func(id string, state resourcepb.ResourceState, address string) *namespacepb.Namespace {
+		return &namespacepb.Namespace{Namespace: id, State: state, Spec: &namespacepb.NamespaceSpec{Description: id + " namespace."}, Endpoints: &namespacepb.Endpoints{GrpcAddress: address}}
+	}
+	active := resourcepb.ResourceState_RESOURCE_STATE_ACTIVE
+	dual := namespace("dual.acct1", active, "us-east-1.aws.api.temporal.io:7233")
+	dual.Spec.MtlsAuth = &namespacepb.MtlsAuthSpec{Enabled: true}
+	cloud := &fakeCloudService{namespaces: []*namespacepb.Namespace{
+		namespace("orders.acct1", active, "orders.acct1.tmprl.cloud:7233"),
+		namespace("payments.acct1", active, "payments.acct1.tmprl.cloud:7233"),
+		namespace("billing.acct1", active, "billing.acct1.tmprl.cloud:7233"),
+		namespace("flaky.acct1", resourcepb.ResourceState_RESOURCE_STATE_UPDATING, "flaky.acct1.tmprl.cloud:7233"),
+		namespace("deleting.acct1", resourcepb.ResourceState_RESOURCE_STATE_DELETING, "deleting.acct1.tmprl.cloud:7233"),
+		namespace("no-api-keys.acct1", active, ""),
+		dual,
+	}}
 	cloudOps := listen(t)
 	gs := grpc.NewServer()
 	cloudservice.RegisterCloudServiceServer(gs, cloud)
 	go gs.Serve(cloudOps)
 	t.Cleanup(gs.Stop)
 
+	var codecMu sync.Mutex
+	var codecPaths []string
+	codecServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		codecMu.Lock()
+		codecPaths = append(codecPaths, r.URL.Path)
+		codecMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"payloads":[]}`)
+	}))
+	t.Cleanup(codecServer.Close)
+	codecRequests := func() int {
+		codecMu.Lock()
+		defer codecMu.Unlock()
+		return len(codecPaths)
+	}
 	cfg, err := config.Parse(fmt.Appendf(nil, `listen: 127.0.0.1:0
 allow_writes: true
-targets:
-  - {name: cloud, description: x, address: us-east-1.aws.api.temporal.io:7233, namespace: orders.acct1}
-  - name: self-hosted
-    description: x
-    address: %q
-    tls_server_name: 127.0.0.1
-    namespace: default
-    workflows: [{type: OrderBackfillWorkflow, task_queue: orders}]
-auth:
+codecs:
+  orders: {endpoint: %s}
+token_exchange:
   resource: https://mcp.example.com/mcp
   audience: operator
   required_scopes: [temporal.read]
-  token_exchange:
-    client_id: temporal-mcp
-    private_key: {file: %q}
-    audience: temporal
-`, selfHosted.Addr(), keyPath), "")
+  client_id: temporal-mcp
+  private_key: {file: %q}
+namespaces:
+  orders.acct1:
+    # "ſtore.acct1" folds to store.acct1 but never takes over that namespace ID.
+    aliases: [orders, "ſtore.acct1"]
+    codec: orders
+    payload_handling: passthrough
+    workflows: [{type: OrderBackfillWorkflow, task_queue: orders}]
+    address: %s
+`, codecServer.URL, keyPath, local), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -766,7 +834,7 @@ auth:
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewServer(t.Context(), t.Context(), "temporal", "0", cfg, clients, newRenderer(t, cfg, logger), io.Discard, logger)
+	s, err := NewServer(serverCtx, t.Context(), "temporal", "0", cfg, clients, newRenderer(t, cfg, logger), io.Discard, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -780,12 +848,64 @@ auth:
 		t.Cleanup(func() { session.Close() })
 		return session
 	}
-	call := func(session *mcp.ClientSession, name, target string) *mcp.CallToolResult {
-		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{"target": target}})
+	call := func(session *mcp.ClientSession, name string, args map[string]any) *mcp.CallToolResult {
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return res
+	}
+	// listTargets returns the names, aliases, descriptions and payload handling of the targets that
+	// list_available_targets lists for session, and the error with which it reports them incomplete.
+	listTargets := func(session *mcp.ClientSession) ([]string, any) {
+		res := call(session, "list_available_targets", nil)
+		var out struct {
+			Result struct {
+				Targets []targetInfo
+				Error   any
+			}
+			Complete bool
+		}
+		if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Complete != (out.Result.Error == nil) {
+			t.Errorf("list_available_targets: complete %v with error %v", out.Complete, out.Result.Error)
+		}
+		targets := []string{}
+		for _, ti := range out.Result.Targets {
+			targets = append(targets, fmt.Sprintf("%s %v %q %s", ti.Name, ti.Aliases, ti.Description, ti.PayloadHandling))
+		}
+		return targets, out.Result.Error
+	}
+	// count returns how many Temporal calls started with prefix, a method and a namespace.
+	count := func(prefix string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(slices.DeleteFunc(slices.Clone(rpcs), func(r string) bool { return !strings.HasPrefix(r, prefix) }))
+	}
+	cloudCalls := func() []string {
+		cloud.mu.Lock()
+		defer cloud.mu.Unlock()
+		calls := cloud.calls
+		cloud.calls = nil
+		return calls
+	}
+	notFound := func(target string) map[string]any {
+		return map[string]any{"code": "not_found", "message": fmt.Sprintf("unknown target %q", target), "retryable": false}
+	}
+	denied := map[string]any{"code": "permission_denied", "message": "no read access", "retryable": false}
+	// oneCallID fails unless every Temporal and Cloud Ops call since it last ran carried the same tool call ID.
+	oneCallID := func(toolCall string) {
+		mu.Lock()
+		cloud.mu.Lock()
+		got := slices.Concat(ids, cloud.callIDs)
+		ids, cloud.callIDs = nil, nil
+		cloud.mu.Unlock()
+		mu.Unlock()
+		if len(got) == 0 || got[0] == "" || slices.ContainsFunc(got, func(id string) bool { return id != got[0] }) {
+			t.Errorf("%s: %s of its Temporal and Cloud Ops calls = %q, want one ID on every call", toolCall, temporal.ToolCallIDHeader, got)
+		}
 	}
 
 	session := connectAs(alice)
@@ -800,54 +920,193 @@ auth:
 	if want := slices.Sorted(slices.Values(s.tools)); !reflect.DeepEqual(slices.Sorted(slices.Values(tools)), want) {
 		t.Errorf("tools = %v, want every tool %v", tools, want)
 	}
-	if res := call(session, "list_startable_workflows", "self-hosted"); !strings.Contains(res.Content[0].(*mcp.TextContent).Text, `"type":"OrderBackfillWorkflow"`) {
-		t.Errorf("list_startable_workflows = %s, want the target's workflow", res.Content[0].(*mcp.TextContent).Text)
+	// Each call lists and describes the namespaces afresh.
+	orders, payments := `orders.acct1 [orders ſtore.acct1] "orders.acct1 namespace." passthrough`, `payments.acct1 [] "payments.acct1 namespace." omit`
+	flakyDown := map[string]any{"code": "temporal_unavailable", "message": "flaky.acct1: the Temporal server reported: flaky is down", "retryable": true}
+	for range 2 {
+		targets, listErr := listTargets(session)
+		oneCallID("list_available_targets")
+		if want := []string{orders, payments}; !reflect.DeepEqual(targets, want) || !reflect.DeepEqual(listErr, flakyDown) {
+			t.Errorf("targets = %q, error %v; want %q, and %v", targets, listErr, want, flakyDown)
+		}
 	}
-	if res := call(session, "check_connection", "self-hosted"); res.IsError {
-		t.Fatalf("check_connection: %s", res.Content[0].(*mcp.TextContent).Text)
+	page := func(token string) string {
+		return "GetNamespaces[" + token + "] Bearer alice-temporal-token list_available_targets"
 	}
-	call(session, "list_search_attributes", "cloud")
+	if got, want := cloudCalls(), slices.Repeat([]string{page(""), page("2"), page("4"), page("6")}, 2); !reflect.DeepEqual(got, want) {
+		t.Errorf("Cloud Ops calls = %q, want %q", got, want)
+	}
+	for _, c := range []struct {
+		namespace string
+		want      int
+	}{{"orders.acct1", 2}, {"payments.acct1", 2}, {"billing.acct1", 2}, {"flaky.acct1", 2 * (1 + len(retryDelays))}, {"deleting.acct1", 0}, {"no-api-keys.acct1", 0}, {"dual.acct1", 0}} {
+		if got := count("DescribeNamespace " + c.namespace + " "); got != c.want {
+			t.Errorf("DescribeNamespace calls on %s = %d, want %d", c.namespace, got, c.want)
+		}
+	}
+
+	// While flaky.acct1 is down, a tool call goes straight to the namespace it names, listed or not.
+	// store.acct1 reaches store.acct1, not orders.acct1 through its alias "ſtore.acct1".
+	describes := count("DescribeNamespace ")
+	for _, target := range []string{"orders", "payments.acct1", "unlisted.acct1", "store.acct1"} {
+		if res := call(session, "count_workflows", map[string]any{"target": target}); res.IsError {
+			t.Errorf("count_workflows on %s: %s", target, res.Content[0].(*mcp.TextContent).Text)
+		}
+		oneCallID("count_workflows on " + target)
+	}
+	for _, namespace := range []string{"orders.acct1", "payments.acct1", "unlisted.acct1", "store.acct1"} {
+		if got := count("CountWorkflowExecutions " + namespace + " "); got != 1 {
+			t.Errorf("CountWorkflowExecutions calls on %s = %d, want 1", namespace, got)
+		}
+	}
+	if got := count("DescribeNamespace ") - describes; got != 0 {
+		t.Errorf("count_workflows made %d DescribeNamespace calls, want none", got)
+	}
+	if got := cloudCalls(); len(got) != 0 {
+		t.Errorf("count_workflows made Cloud Ops calls %q, want none", got)
+	}
+	calls := count("")
+	for _, target := range []string{"payments", "payments.acct1.tmprl.cloud"} {
+		if got := errorContent(t, call(session, "count_workflows", map[string]any{"target": target})); !reflect.DeepEqual(got, notFound(target)) {
+			t.Errorf("count_workflows on %s = %v, want %v", target, got, notFound(target))
+		}
+	}
+	if got := count("") - calls; got != 0 {
+		t.Errorf("count_workflows on names that are not namespace IDs made %d Temporal calls, want none", got)
+	}
+	for _, tool := range []string{"count_workflows", "list_startable_workflows"} {
+		if got := errorContent(t, call(session, tool, map[string]any{"target": "billing.acct1"})); !reflect.DeepEqual(got, denied) {
+			t.Errorf("%s on a namespace the caller may not read = %v, want %v", tool, got, denied)
+		}
+	}
+	if res := call(session, "list_startable_workflows", map[string]any{"target": "orders.acct1"}); !strings.Contains(res.Content[0].(*mcp.TextContent).Text, `"type":"OrderBackfillWorkflow"`) {
+		t.Errorf("list_startable_workflows = %s, want the namespace's workflow", res.Content[0].(*mcp.TextContent).Text)
+	}
+	if res := call(session, "list_startable_workflows", map[string]any{"target": "payments.acct1"}); strings.Contains(res.Content[0].(*mcp.TextContent).Text, "OrderBackfillWorkflow") {
+		t.Errorf("list_startable_workflows on a namespace without settings = %s, want no workflows", res.Content[0].(*mcp.TextContent).Text)
+	}
+	res := call(session, "start_workflow", map[string]any{"target": "payments.acct1", "workflow_id": "w", "workflow_type": "OrderBackfillWorkflow", "input": []any{}})
+	if got := errorContent(t, res); got["code"] != "not_found" {
+		t.Errorf("start_workflow on a namespace without settings = %v, want not_found", got)
+	}
+	call(session, "list_search_attributes", map[string]any{"target": "payments.acct1"})
+	if got, want := cloudCalls(), []string{"payments.acct1 Bearer alice-temporal-token list_search_attributes"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Cloud Ops calls = %q, want %q", got, want)
+	}
+	mu.Lock()
+	flakyUp = true
+	mu.Unlock()
+	if targets, listErr := listTargets(session); !reflect.DeepEqual(targets, []string{orders, payments, `flaky.acct1 [] "flaky.acct1 namespace." omit`}) || listErr != nil {
+		t.Errorf("once flaky.acct1 is up: targets = %q, error %v; want it too, and no error", targets, listErr)
+	}
+	cloudCalls()
+	checked := call(session, "check_connection", map[string]any{"target": "orders"})
+	var check struct {
+		Result struct{ Stages []stage }
+	}
+	if err := json.Unmarshal([]byte(checked.Content[0].(*mcp.TextContent).Text), &check); err != nil {
+		t.Fatal(err)
+	}
+	if len(check.Result.Stages) != 3 || check.Result.Stages[2].Status == "skipped" || codecRequests() == 0 {
+		t.Errorf("check_connection on orders = %+v with %d codec requests, want a codec stage that ran and a request to the codec server", check.Result.Stages, codecRequests())
+	}
 	clientVersion := "0 (transport=http; sso=true; issuer=127.0.0.1; credential=token_exchange)"
 	mu.Lock()
-	if want := []string{"Bearer temporal-token-1 " + clientVersion, "Bearer temporal-token-1 " + clientVersion}; !reflect.DeepEqual(rpcs, want) {
-		t.Errorf("self-hosted calls = %q, want %q", rpcs, want)
+	for _, rpc := range rpcs {
+		if !strings.HasSuffix(rpc, " Bearer alice-temporal-token "+clientVersion) {
+			t.Errorf("Temporal call %q, want alice's Temporal token and client version %q", rpc, clientVersion)
+		}
 	}
 	mu.Unlock()
+
+	// erin may list every namespace but read none.
+	session = connectAs(erin)
 	cloud.mu.Lock()
-	if want := []string{"orders.acct1 Bearer temporal-token-1 list_search_attributes"}; !reflect.DeepEqual(cloud.calls, want) {
-		t.Errorf("Cloud Ops calls = %q, want %q", cloud.calls, want)
-	}
+	cloud.err = status.Error(codes.ResourceExhausted, "slow down")
 	cloud.mu.Unlock()
+	if got, want := errorContent(t, call(session, "list_available_targets", nil)), map[string]any{"code": "rate_limited", "message": "slow down", "retryable": true}; !reflect.DeepEqual(got, want) {
+		t.Errorf("list_available_targets while GetNamespaces fails = %v, want %v", got, want)
+	}
+	cloud.mu.Lock()
+	cloud.err = nil
+	cloud.mu.Unlock()
+	if targets, listErr := listTargets(session); len(targets) != 0 || listErr != nil {
+		t.Errorf("for a caller who may read no namespace: targets = %q, error %v; want none, and no error", targets, listErr)
+	}
+	if got := errorContent(t, call(session, "count_workflows", map[string]any{"target": "orders.acct1"})); !reflect.DeepEqual(got, denied) {
+		t.Errorf("count_workflows on a namespace the caller may not read = %v, want %v", got, denied)
+	}
+	if got := len(cloudCalls()); got != 1+4 {
+		t.Errorf("%d Cloud Ops calls for erin, want 5: the failed one, then every page", got)
+	}
+	codecBefore := codecRequests()
+	checked = call(session, "check_connection", map[string]any{"target": "orders.acct1"})
+	check.Result.Stages = nil
+	if err := json.Unmarshal([]byte(checked.Content[0].(*mcp.TextContent).Text), &check); err != nil {
+		t.Fatal(err)
+	}
+	if st := check.Result.Stages; len(st) != 3 || st[1].Status != "failed" || st[2].Status != "skipped" || st[2].Reason == nil || *st[2].Reason != "not run because the namespace stage did not succeed" {
+		t.Errorf("check_connection on a namespace the caller may not read = %+v, want a failed namespace stage and a skipped codec stage", st)
+	}
+	// A namespace without a codec gets the same codec stage, so the stage does not reveal whether the namespace has one.
+	checked = call(session, "check_connection", map[string]any{"target": "payments.acct1"})
+	check.Result.Stages = nil
+	if err := json.Unmarshal([]byte(checked.Content[0].(*mcp.TextContent).Text), &check); err != nil {
+		t.Fatal(err)
+	}
+	if st := check.Result.Stages; len(st) != 3 || st[2].Status != "skipped" || st[2].Reason == nil || *st[2].Reason != "not run because the namespace stage did not succeed" {
+		t.Errorf("check_connection on a namespace without a codec that the caller may not read = %+v, want a skipped codec stage with the same reason", st)
+	}
+	for _, workflowType := range []string{"OrderBackfillWorkflow", "UnknownWorkflow"} {
+		res := call(session, "start_workflow", map[string]any{"target": "orders.acct1", "workflow_id": "w", "workflow_type": workflowType, "input": []any{map[string]any{"order_ids": []any{"a"}}}})
+		if got := errorContent(t, res); !reflect.DeepEqual(got, denied) {
+			t.Errorf("start_workflow of %s on a namespace the caller may not read = %v, want %v", workflowType, got, denied)
+		}
+	}
+	if got := codecRequests() - codecBefore; got != 0 {
+		t.Errorf("erin's denied calls made %d codec requests, want none", got)
+	}
 
 	for _, c := range []struct {
-		caller, tool, target, code string
-		retryable                  bool
+		caller, code string
+		retryable    bool
 	}{
-		{bob, "count_workflows", "self-hosted", "permission_denied", false},
-		{bob, "list_search_attributes", "cloud", "permission_denied", false},
-		{carol, "count_workflows", "self-hosted", "temporal_unavailable", true},
-		{carol, "list_search_attributes", "cloud", "temporal_unavailable", true},
-		{dave, "count_workflows", "self-hosted", "rate_limited", true},
+		{bob, "permission_denied", false},
+		{carol, "temporal_unavailable", true},
+		{dave, "rate_limited", true},
 	} {
-		res := call(connectAs(c.caller), c.tool, c.target)
-		if got, want := errorContent(t, res), map[string]any{"code": c.code, "message": "your access token could not be exchanged for a Temporal token; the cause is in this server's log", "retryable": c.retryable}; !reflect.DeepEqual(got, want) {
-			t.Errorf("%s on %s for a caller whose exchange fails = %v, want %v", c.tool, c.target, got, want)
+		session := connectAs(c.caller)
+		exchangeFailed := map[string]any{"code": c.code, "message": "your access token could not be exchanged for a Temporal token; the cause is in this server's log", "retryable": c.retryable}
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{{"list_available_targets", nil}, {"count_workflows", map[string]any{"target": "orders"}}} {
+			if got := errorContent(t, call(session, tc.tool, tc.args)); !reflect.DeepEqual(got, exchangeFailed) {
+				t.Errorf("%s for a caller whose exchange fails = %v, want %v", tc.tool, got, exchangeFailed)
+			}
 		}
 	}
 	mu.Lock()
-	cloud.mu.Lock()
-	if want := 1 + 3 + 2*(1+len(retryDelays)); len(rpcs) != 2 || len(cloud.calls) != 1 || exchanges != want {
-		t.Errorf("after the failed exchanges: %d self-hosted calls, %d Cloud Ops calls and %d exchanges, want 2, 1 and %d", len(rpcs), len(cloud.calls), exchanges, want)
+	if want := 1 + 1 + 2 + 2*(1+len(retryDelays)) + 2; exchanges != want {
+		t.Errorf("%d exchanges, want %d: one each for alice and erin, whose tokens are reused, and one for each call by bob and dave and attempt by carol", exchanges, want)
 	}
-	cloud.mu.Unlock()
 	mu.Unlock()
 	log, err := os.ReadFile(logs.Name())
-	if err != nil || !strings.Contains(string(log), "invalid_grant") {
-		t.Errorf("error log %q, %v; want the provider's error", log, err)
+	if err != nil || !strings.Contains(string(log), "invalid_grant") || !strings.Contains(string(log), `msg="cannot describe namespace" namespace=flaky.acct1`) {
+		t.Errorf("error log %q, %v; want the provider's error, and flaky.acct1's", log, err)
 	}
-	for _, secret := range []string{"eyJ", "temporal-token-", "raw-body-marker", "PRIVATE KEY"} {
+	for _, secret := range []string{"eyJ", "temporal-token", "raw-body-marker", "PRIVATE KEY"} {
 		if strings.Contains(string(log), secret) {
 			t.Errorf("error log %q contains %q", log, secret)
 		}
+	}
+	// Shutting down while list_available_targets describes namespaces fails the call as shutting down and logs nothing.
+	session = connectAs(alice)
+	shutdownDuringDescribe.Store(true)
+	if got, want := errorContent(t, call(session, "list_available_targets", nil)), map[string]any{"code": "server_shutting_down", "message": errServerShutdown.Error(), "retryable": true}; !reflect.DeepEqual(got, want) {
+		t.Errorf("list_available_targets during shutdown = %v, want %v", got, want)
+	}
+	if after, err := os.ReadFile(logs.Name()); err != nil || strings.Count(string(after), `msg="cannot describe namespace"`) != strings.Count(string(log), `msg="cannot describe namespace"`) {
+		t.Errorf("error log after shutdown %q, %v; want no new cannot describe namespace lines", after, err)
 	}
 }

@@ -13,7 +13,7 @@ spec:
     metadata:
       annotations:
         {{- if .Values.watchConfig }}
-        {{- $restartOnly := pick (fromYaml .Values.config) "listen" "listen_tls" "auth" "audit_log_file" "error_log_file" }}
+        {{- $restartOnly := pick (fromYaml .Values.config) "listen" "listen_tls" "auth" "token_exchange" "audit_log_file" "error_log_file" }}
         {{- include "temporal-mcp.requireStrings" (list "config" $restartOnly) }}
         checksum/config: {{ $restartOnly | toYaml | sha256sum }}
         {{- else }}
@@ -46,7 +46,7 @@ spec:
           ports:
             - name: mcp
               containerPort: {{ include "temporal-mcp.listenPort" . }}
-          {{- with and (hasKey (fromYaml .Values.config) "auth") .Values.readinessProbe }}
+          {{- with and (pick (fromYaml .Values.config) "auth" "token_exchange") .Values.readinessProbe }}
           {{- with .httpGet }}
           {{- $_ := set . "scheme" (ternary "HTTPS" "HTTP" (hasKey (fromYaml $.Values.config) "listen_tls")) }}
           {{- end }}

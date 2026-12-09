@@ -37,6 +37,16 @@ type auditRecord struct {
 
 type auditKey struct{}
 
+// targetArgument returns the target argument of call, or nil if it has none.
+func targetArgument(call *mcp.CallToolRequest) *string {
+	var fields map[string]json.RawMessage
+	var target *string
+	if json.Unmarshal(call.Params.Arguments, &fields) != nil || json.Unmarshal(fields["target"], &target) != nil {
+		return nil
+	}
+	return target
+}
+
 // auditRecordFrom returns the audit record of the tool call in ctx, or nil outside one.
 func auditRecordFrom(ctx context.Context) *auditRecord {
 	rec, _ := ctx.Value(auditKey{}).(*auditRecord)
@@ -74,15 +84,11 @@ func audit(w io.Writer, logger *slog.Logger, access map[string]string) mcp.Middl
 				caller := identity.CallerFromTokenInfo(call.Extra.TokenInfo)
 				rec.Issuer, rec.Subject = &caller.Issuer, &caller.Subject
 			}
-			var fields map[string]json.RawMessage
-			if json.Unmarshal(call.Params.Arguments, &fields) == nil {
-				var target *string
-				if json.Unmarshal(fields["target"], &target) == nil && target != nil {
-					if t, ok := snapshotFrom(ctx).cfg.Lookup(*target); ok {
-						target = &t.Name
-					}
-					rec.Target = target
+			if target := targetArgument(call); target != nil {
+				if t, ok := snapshotFrom(ctx).cfg.Lookup(*target); ok {
+					target = &t.Name
 				}
+				rec.Target = target
 			}
 			res, err := next(temporal.CountCalls(context.WithValue(ctx, auditKey{}, rec), &rec.calls), method, req)
 			rec.DurationMS, rec.TemporalCalls = time.Since(start).Milliseconds(), rec.calls.Load()

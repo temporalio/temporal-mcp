@@ -66,7 +66,13 @@ func checkConnection(cfg *config.Config, clients *temporal.Clients, payloads *pa
 			}
 		}
 		codec := stage{Name: "codec", Status: "skipped", Reason: new("not run because the target has no codec")}
-		if t.Codec != "" {
+		switch {
+		// With a token exchange config, the codec server is checked only for a caller that Temporal Cloud lets read the
+		// namespace.
+		case cfg.TokenExchange != nil && namespace.Status != "ok":
+			codec.Reason = new("not run because the namespace stage did not succeed")
+		case t.Codec == "":
+		default:
 			codec, err = runStage(ctx, "codec", func(ctx context.Context) string { return payloads.CheckCodec(ctx, t.Name) })
 			if err != nil {
 				return nil, envelope[connectionCheck]{}, err

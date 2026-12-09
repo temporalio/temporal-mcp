@@ -69,33 +69,60 @@ func TestWatchConfig(t *testing.T) {
 }
 
 func TestCheckRestartOnly(t *testing.T) {
-	// cfg returns a config that sets each field the server reads only at startup, edited by change.
-	cfg := func(change func(*config.Config)) *config.Config {
+	// cfg returns a config that sets each field the server reads only at startup, edited by change; with exchange,
+	// a token exchange config.
+	cfg := func(exchange bool, change func(*config.Config)) *config.Config {
 		c := &config.Config{
-			Listen:       "127.0.0.1:8080",
-			ListenTLS:    &config.Certificate{CertFile: "tls.crt", KeyFile: "tls.key"},
-			Auth:         &config.Auth{Resource: "https://mcp.example.com/mcp", Audience: "a"},
-			AuditLogFile: "audit.log",
-			ErrorLogFile: "error.log",
+			Settings: config.Settings{
+				Listen:       "127.0.0.1:8080",
+				ListenTLS:    &config.Certificate{CertFile: "tls.crt", KeyFile: "tls.key"},
+				AuditLogFile: "audit.log",
+				ErrorLogFile: "error.log",
+			},
+			Auth: &config.Auth{Resource: "https://mcp.example.com/mcp", Audience: "a"},
+		}
+		if exchange {
+			c.TokenExchange = &config.TokenExchange{ClientID: "c", PrivateKey: config.Secret{File: "c.key"}}
 		}
 		change(c)
 		return c
 	}
 	for _, tt := range []struct {
-		change func(*config.Config)
-		want   string
+		exchange bool
+		change   func(*config.Config)
+		want     string
 	}{
-		{func(c *config.Config) { c.ListenTLS.KeyFile = "other.key" }, "listen_tls: "},
-		{func(c *config.Config) { c.Auth.Audience = "b" }, "auth: "},
-		{func(c *config.Config) { c.AuditLogFile = "other.log" }, "audit_log_file: "},
-		{func(c *config.Config) { c.ErrorLogFile = "other.log" }, "error_log_file: "},
-		{func(c *config.Config) { c.Listen, c.Auth.Audience = "127.0.0.1:8081", "b" }, "listen, auth: "},
-		{func(c *config.Config) {
+		{false, func(c *config.Config) { c.ListenTLS.KeyFile = "other.key" }, "listen_tls: "},
+		{false, func(c *config.Config) { c.Auth.Audience = "b" }, "auth: "},
+		{false, func(c *config.Config) { c.AuditLogFile = "other.log" }, "audit_log_file: "},
+		{false, func(c *config.Config) { c.ErrorLogFile = "other.log" }, "error_log_file: "},
+		{false, func(c *config.Config) { c.Listen, c.Auth.Audience = "127.0.0.1:8081", "b" }, "listen, auth: "},
+		{false, func(c *config.Config) {
 			c.Targets, c.Authorization, c.ShutdownTimeout = []config.Target{{Name: "b"}}, &config.Authorization{}, time.Second
 		}, "<nil>"},
+		{false, func(c *config.Config) { c.TokenExchange = &config.TokenExchange{} }, "auth, token_exchange: "},
+		{true, func(c *config.Config) { c.TokenExchange.PrivateKey.File = "d.key" }, "token_exchange: "},
+		{true, func(c *config.Config) {
+			c.Targets = []config.Target{{Name: "a.acct", Address: "vpce.example.com:7233", Namespace: "a.acct", TargetSettings: config.TargetSettings{PayloadHandling: config.PayloadPassthrough}}}
+			c.Codecs, c.AllowWrites = map[string]config.Codec{"c": {Endpoint: "https://codec.example.com"}}, true
+		}, "<nil>"},
 	} {
-		if got := fmt.Sprint(checkRestartOnly(cfg(func(*config.Config) {}), cfg(tt.change))); !strings.HasPrefix(got, tt.want) {
+		if got := fmt.Sprint(checkRestartOnly(cfg(tt.exchange, func(*config.Config) {}), cfg(tt.exchange, tt.change))); !strings.HasPrefix(got, tt.want) {
 			t.Errorf("checkRestartOnly = %s, want %s...", got, tt.want)
 		}
+	}
+}
+
+func TestTargetChanges(t *testing.T) {
+	// parse returns a token exchange config whose namespace orders.acct has settings.
+	parse := func(settings string) *config.Config {
+		cfg, err := config.Parse([]byte("listen: 0.0.0.0:8443\ntoken_exchange: {resource: https://mcp.example.com/mcp, audience: a, required_scopes: [s], client_id: c, private_key: {file: k}}\nnamespaces:\n  orders.acct: "+settings+"\n"), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	if got := fmt.Sprint(targetChanges(parse("{}"), parse("{address: vpce.example.com:7233}"))); got != "[] [] [orders.acct]" {
+		t.Errorf("targetChanges of an address change = %s, want [] [] [orders.acct]", got)
 	}
 }

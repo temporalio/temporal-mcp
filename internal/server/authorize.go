@@ -27,7 +27,9 @@ type targetsKey struct{}
 // list_available_targets, the targets its caller may use any tool on, under the
 // config of the snapshot that pin gave the request. access maps each tool to
 // "read" or "write". When the server authorizes nothing itself, tools that
-// write require AllowWrites.
+// write require AllowWrites. With a token exchange config, a tool call gets the
+// view of the snapshot that namespaceView gives it, since Temporal Cloud decides
+// which namespaces the caller may use.
 func authorize(access map[string]string) mcp.Middleware {
 	callerGrants := func(sn *snapshot, req mcp.Request) map[string][]string {
 		if !authorizesNothing(sn.cfg) {
@@ -55,19 +57,35 @@ func authorize(access map[string]string) mcp.Middleware {
 				}
 				sn := snapshotFrom(ctx)
 				g := callerGrants(sn, req)
-				list.Tools = slices.DeleteFunc(list.Tools, func(t *mcp.Tool) bool { return t == nil || len(g[t.Name]) == 0 })
+				list.Tools = slices.DeleteFunc(list.Tools, func(t *mcp.Tool) bool {
+					if t == nil {
+						return true
+					}
+					_, ok := g[t.Name]
+					return !ok
+				})
 				if sn.cfg.Auth != nil {
 					list.CacheScope = "private"
 				}
 				return list, err
 			case *mcp.CallToolRequest:
-				g := callerGrants(snapshotFrom(ctx), req)
-				targets := g[r.Params.Name]
-				if len(targets) == 0 {
+				sn := snapshotFrom(ctx)
+				g := callerGrants(sn, req)
+				targets, ok := g[r.Params.Name]
+				if !ok {
 					if rec := auditRecordFrom(ctx); rec != nil {
 						rec.denied = true
 					}
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("unknown tool %q", r.Params.Name)}
+				}
+				if sn.cfg.TokenExchange != nil {
+					var err error
+					if sn, err = namespaceView(ctx, sn, r); err != nil {
+						return errorResult(err), nil
+					}
+					ctx = context.WithValue(ctx, snapshotKey{}, sn)
+					g = callerGrants(sn, req)
+					targets = g[r.Params.Name]
 				}
 				if r.Params.Name == "list_available_targets" {
 					targets = slices.Concat(slices.Collect(maps.Values(g))...)
@@ -165,7 +183,7 @@ func offeredWithoutWrites(access map[string]string, tool string) bool {
 }
 
 func authorizesNothing(cfg *config.Config) bool {
-	return cfg.Auth == nil || cfg.TokenExchange() != nil
+	return cfg.Auth == nil || cfg.TokenExchange != nil
 }
 
 func resolveProfileTools(cfg *config.Config, tools []string, access map[string]string, logger *slog.Logger) error {

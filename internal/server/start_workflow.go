@@ -79,6 +79,9 @@ func startWorkflow(cfg *config.Config, clients *temporal.Clients, payloads *payl
 		if err != nil {
 			return nil, none, err
 		}
+		if err := checkReadable(ctx, cfg, clients, t); err != nil {
+			return nil, none, err
+		}
 		workflows := startableWorkflows(cfg, req, t)
 		i := slices.IndexFunc(workflows, func(w config.Workflow) bool { return w.Type == in.WorkflowType })
 		if i < 0 {

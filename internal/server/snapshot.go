@@ -21,17 +21,28 @@ type snapshot struct {
 	clients  *temporal.Clients
 	payloads *payload.Renderer
 	targets  []string
-	names    searchAttributeNames
+	names    *searchAttributeNames
 	// holders counts the tool calls that hold the snapshot.
 	holders sync.WaitGroup
 }
 
 func newSnapshot(cfg *config.Config, clients *temporal.Clients, payloads *payload.Renderer) *snapshot {
-	sn := &snapshot{cfg: cfg, clients: clients, payloads: payloads, targets: make([]string, len(cfg.Targets))}
+	sn := &snapshot{cfg: cfg, clients: clients, payloads: payloads, targets: make([]string, len(cfg.Targets)), names: &searchAttributeNames{}}
 	for i, t := range cfg.Targets {
 		sn.targets[i] = t.Name
 	}
 	return sn
+}
+
+// view returns sn as one tool call sees it, with targets as its targets and clients as its clients.
+func (sn *snapshot) view(targets []config.Target, clients *temporal.Clients) *snapshot {
+	cfg := *sn.cfg
+	cfg.Targets = targets
+	v := &snapshot{cfg: &cfg, clients: clients, payloads: sn.payloads, names: sn.names}
+	for _, t := range targets {
+		v.targets = append(v.targets, t.Name)
+	}
+	return v
 }
 
 type snapshotKey struct{}

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/net/http/httpguts"
@@ -150,6 +151,20 @@ const temporalCloudIssuer = "https://login.tmprl.cloud/"
 
 // NamespaceID matches a Temporal Cloud namespace ID: the namespace's name, a dot and its account ID.
 var NamespaceID = regexp.MustCompile(`^[a-z][a-z0-9-]*[a-z0-9]\.[a-z0-9]+$`)
+
+// foldASCII returns s with each rune that equals an ASCII letter ignoring case, as strings.EqualFold compares them,
+// replaced by that letter in lower case, so that NamespaceID matches it if some name equal to s ignoring case has the
+// form of a namespace ID.
+func foldASCII(s string) string {
+	return strings.Map(func(r rune) rune {
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f <= unicode.MaxASCII {
+				return unicode.ToLower(f)
+			}
+		}
+		return r
+	}, s)
+}
 
 // NamespaceSettings are the settings of a namespace in a token exchange config.
 type NamespaceSettings struct {
@@ -902,8 +917,8 @@ func (f *tokenExchangeFile) validate() error {
 			errs = append(errs, fmt.Errorf("%s: not a namespace ID, which is the namespace's name, a dot and its account ID, such as payments-prod.a1b2c", label))
 		}
 		for _, alias := range n.Aliases {
-			if NamespaceID.MatchString(strings.ToLower(alias)) {
-				errs = append(errs, fmt.Errorf("%s: alias %q has the form of a namespace ID, so tool calls could confuse it with the namespace that has that ID", label, alias))
+			if NamespaceID.MatchString(foldASCII(alias)) {
+				errs = append(errs, fmt.Errorf("%s: alias %q has the form of a namespace ID when case is ignored, so tool calls could confuse it with the namespace that has that ID", label, alias))
 			}
 		}
 		if n.Address != "" {
@@ -912,7 +927,7 @@ func (f *tokenExchangeFile) validate() error {
 			}
 		}
 		errs = append(errs, n.validate(label, f.Codecs)...)
-		// name is empty, since an alias with the form of a namespace ID is already an error.
+		// name is empty, since an alias equal ignoring case to a name with the form of a namespace ID is already an error.
 		entries = append(entries, aliased{label, "this namespace", "", n.Aliases})
 	}
 	errs = append(errs, aliasConflicts(entries)...)

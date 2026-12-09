@@ -85,8 +85,8 @@ func audit(w io.Writer, logger *slog.Logger, access map[string]string) mcp.Middl
 				rec.Issuer, rec.Subject = &caller.Issuer, &caller.Subject
 			}
 			if target := targetArgument(call); target != nil {
-				if t, ok := snapshotFrom(ctx).cfg.Lookup(*target); ok {
-					target = &t.Name
+				if name, ok := targetName(snapshotFrom(ctx).cfg, *target); ok {
+					target = &name
 				}
 				rec.Target = target
 			}

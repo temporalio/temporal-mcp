@@ -20,8 +20,9 @@ import (
 	"github.com/temporalio/temporal-mcp/internal/temporal"
 )
 
-// maxConcurrentDescribes is the most DescribeNamespace calls that list_available_targets makes at once.
-const maxConcurrentDescribes = 16
+// maxConcurrentDescribes is the most DescribeNamespace calls that list_available_targets makes at once. Tests change
+// it.
+var maxConcurrentDescribes = 16
 
 var listAvailableTargetsRPCs = []string{cloudservice.CloudService_GetNamespaces_FullMethodName, workflowservice.WorkflowService_DescribeNamespace_FullMethodName}
 
@@ -29,22 +30,31 @@ var listAvailableTargetsRPCs = []string{cloudservice.CloudService_GetNamespaces_
 // replace it.
 var namespaceAddress = func(id string) string { return id + ".tmprl.cloud:7233" }
 
+// targetName returns the name of the target that a tool call's target argument arg names in cfg: with a token exchange
+// config, arg itself if it is a namespace ID, and otherwise the name of the target that cfg.Lookup finds. It returns
+// false if arg names no target.
+func targetName(cfg *config.Config, arg string) (string, bool) {
+	if cfg.TokenExchange != nil && config.NamespaceID.MatchString(arg) {
+		return arg, true
+	}
+	t, ok := cfg.Lookup(arg)
+	if !ok {
+		return "", false
+	}
+	return t.Name, true
+}
+
 // namespaceView returns the view of sn, with a token exchange config, for the tool call req: its one target is the
-// namespace that req's target argument names, by its ID or, if the argument is not an ID, by an alias in sn's
-// namespaces, and has a client.
+// namespace that targetName finds for req's target argument, and has a client.
 // It returns sn if req has no target argument, and a view with no targets if the argument names no namespace.
 func namespaceView(ctx context.Context, sn *snapshot, req *mcp.CallToolRequest) (*snapshot, error) {
-	name := targetArgument(req)
-	if name == nil {
+	arg := targetArgument(req)
+	if arg == nil {
 		return sn, nil
 	}
-	id := *name
-	if !config.NamespaceID.MatchString(id) {
-		t, ok := sn.cfg.Lookup(id)
-		if !ok {
-			return sn.view(nil, sn.clients), nil
-		}
-		id = t.Name
+	id, ok := targetName(sn.cfg, *arg)
+	if !ok {
+		return sn.view(nil, sn.clients), nil
 	}
 	t := namespaceTarget(sn.cfg, id)
 	clients, err := sn.clients.Namespace(ctx, t)
@@ -88,8 +98,15 @@ func readableNamespaces(ctx context.Context, sn *snapshot, logger *slog.Logger) 
 	seats := make(chan struct{}, maxConcurrentDescribes)
 	for i := range listed {
 		wg.Go(func() {
-			seats <- struct{}{}
-			defer func() { <-seats }()
+			select {
+			case seats <- struct{}{}:
+				defer func() { <-seats }()
+			case <-describes.Done():
+			}
+			// Once the listing or the describes stop, a probe gets no client, whether or not it got a seat.
+			if errs[i] = describes.Err(); errs[i] != nil {
+				return
+			}
 			// A client that sn.clients doesn't keep closes once its describe returns, not once the listing does.
 			ctx, cancel := context.WithCancel(describes)
 			defer cancel()

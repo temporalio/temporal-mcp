@@ -821,14 +821,17 @@ func TestParseInvalid(t *testing.T) {
 token_exchange:
   client_id: " "
 namespaces:
-  aa.acct: {aliases: [BB.ACCT], address: vpce.example.com}
+  aa.acct: {aliases: [BB.ACCT, "ſtore.acct1", Store.acct1, "\u212Aey.acct1"], address: vpce.example.com}
   bb.acct: {codec: missing}
   payments-prod: {}
 `,
 			want: []string{
 				"token_exchange: client_id is required",
 				`namespaces: "aa.acct": address: address vpce.example.com: missing port`,
-				`namespaces: "aa.acct": alias "BB.ACCT" has the form of a namespace ID`,
+				`namespaces: "aa.acct": alias "BB.ACCT" has the form of a namespace ID when case is ignored`,
+				`namespaces: "aa.acct": alias "ſtore.acct1" has the form of a namespace ID when case is ignored`,
+				`namespaces: "aa.acct": alias "Store.acct1" has the form of a namespace ID when case is ignored`,
+				"namespaces: \"aa.acct\": alias \"\u212Aey.acct1\" has the form of a namespace ID when case is ignored",
 				`namespaces: "bb.acct": codec "missing" is not one of codecs`,
 				`namespaces: "payments-prod": not a namespace ID`,
 			},

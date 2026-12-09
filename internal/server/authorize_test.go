@@ -771,6 +771,10 @@ func TestTokenExchange(t *testing.T) {
 	closed.Close()
 	// Every namespace's own endpoint is the fake server, except orders.acct1's, so only its address reaches the server.
 	t.Cleanup(func() { namespaceAddress = func(id string) string { return id + ".tmprl.cloud:7233" } })
+	// With one DescribeNamespace call at a time, a call that stops the listing leaves the others queued.
+	describesAtOnce := maxConcurrentDescribes
+	t.Cleanup(func() { maxConcurrentDescribes = describesAtOnce })
+	maxConcurrentDescribes = 1
 	namespaceAddress = func(id string) string {
 		if id == "orders.acct1" {
 			return closed.Addr().String()
@@ -825,8 +829,7 @@ token_exchange:
   private_key: {file: %q}
 namespaces:
   orders.acct1:
-    # "ſtore.acct1" folds to store.acct1 but never takes over that namespace ID.
-    aliases: [orders, "ſtore.acct1"]
+    aliases: [orders]
     codec: orders
     payload_handling: passthrough
     workflows: [{type: OrderBackfillWorkflow, task_queue: orders}]
@@ -845,13 +848,18 @@ namespaces:
 	}
 	t.Cleanup(func() { logs.Close() })
 	logger := slog.New(slog.NewTextHandler(logs, nil))
+	records, err := os.Create(filepath.Join(dir, "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { records.Close() })
 	pool := x509.NewCertPool()
 	pool.AddCert(cert)
 	clients, err := temporal.NewClients(cfg, "http", "test", "0", logger, temporal.WithRootCAs(pool), temporal.WithPlaintextCloudOpsAPI(cloudOps.Addr().String()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewServer(serverCtx, t.Context(), "temporal", "0", cfg, clients, newRenderer(t, cfg, logger), io.Discard, logger)
+	s, err := NewServer(serverCtx, t.Context(), "temporal", "0", cfg, clients, newRenderer(t, cfg, logger), records, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -938,7 +946,7 @@ namespaces:
 		t.Errorf("tools = %v, want every tool %v", tools, want)
 	}
 	// Each call lists and describes the namespaces afresh.
-	orders, payments := `orders.acct1 [orders ſtore.acct1] "orders.acct1 namespace." passthrough`, `payments.acct1 [] "payments.acct1 namespace." omit`
+	orders, payments := `orders.acct1 [orders] "orders.acct1 namespace." passthrough`, `payments.acct1 [] "payments.acct1 namespace." omit`
 	flakyDown := map[string]any{"code": "temporal_unavailable", "message": "flaky.acct1: the Temporal server reported: flaky is down", "retryable": true}
 	for range 2 {
 		targets, listErr := listTargets(session)
@@ -963,15 +971,28 @@ namespaces:
 	}
 
 	// While flaky.acct1 is down, a tool call goes straight to the namespace it names, listed or not.
-	// store.acct1 reaches store.acct1, not orders.acct1 through its alias "ſtore.acct1".
 	describes := count("DescribeNamespace ")
-	for _, target := range []string{"orders", "payments.acct1", "unlisted.acct1", "store.acct1"} {
+	for _, target := range []string{"orders", "payments.acct1", "unlisted.acct1"} {
 		if res := call(session, "count_workflows", map[string]any{"target": target}); res.IsError {
 			t.Errorf("count_workflows on %s: %s", target, res.Content[0].(*mcp.TextContent).Text)
 		}
 		oneCallID("count_workflows on " + target)
 	}
-	for _, namespace := range []string{"orders.acct1", "payments.acct1", "unlisted.acct1", "store.acct1"} {
+	audited, err := os.ReadFile(records.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auditTargets []string
+	for line := range bytes.Lines(audited) {
+		var rec struct{ Tool, Target string }
+		if json.Unmarshal(line, &rec) == nil && rec.Tool == "count_workflows" {
+			auditTargets = append(auditTargets, rec.Target)
+		}
+	}
+	if want := []string{"orders.acct1", "payments.acct1", "unlisted.acct1"}; !reflect.DeepEqual(auditTargets, want) {
+		t.Errorf("audit records of count_workflows name targets %q, want the namespaces the calls went to, %q", auditTargets, want)
+	}
+	for _, namespace := range []string{"orders.acct1", "payments.acct1", "unlisted.acct1"} {
 		if got := count("CountWorkflowExecutions " + namespace + " "); got != 1 {
 			t.Errorf("CountWorkflowExecutions calls on %s = %d, want 1", namespace, got)
 		}
@@ -1108,14 +1129,13 @@ namespaces:
 	if got := errorContent(t, call(connectAs(frank), "list_available_targets", nil)); !reflect.DeepEqual(got, exchangeRefused) {
 		t.Errorf("list_available_targets when an exchange for DescribeNamespace is refused = %v, want %v", got, exchangeRefused)
 	}
-	// Each of the 4 DescribeNamespace calls may start a refused exchange before the first refusal stops the others.
+	// The first refusal stops the DescribeNamespace calls still queued, so they send no more exchanges.
 	mu.Lock()
-	refused := frankExchanges - 4
-	if refused < 1 || refused > 4 {
-		t.Errorf("%d refused exchanges for frank, want 1 to 4", refused)
+	if frankExchanges != 4+1 {
+		t.Errorf("%d exchanges for frank, want 5: one for each GetNamespaces page, then one refused", frankExchanges)
 	}
-	if want := 1 + 1 + 2 + 2*(1+len(retryDelays)) + 2 + 4 + refused; exchanges != want {
-		t.Errorf("%d exchanges, want %d: one each for alice and erin, whose tokens are reused, one for each call by bob and dave and attempt by carol, and frank's", exchanges, want)
+	if want := 1 + 1 + 2 + 2*(1+len(retryDelays)) + 2 + 4 + 1; exchanges != want {
+		t.Errorf("%d exchanges, want %d: one each for alice and erin, whose tokens are reused, one for each call by bob and dave and attempt by carol, and frank's 5", exchanges, want)
 	}
 	mu.Unlock()
 	log, err := os.ReadFile(logs.Name())

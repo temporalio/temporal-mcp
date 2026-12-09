@@ -65,7 +65,7 @@ Each target's name is the namespace ID, such as `payments-prod.a1b2c`, and its d
 
 Optional. A map from a namespace ID to the settings that apply when the namespace is one of a user's targets. An entry never shows or hides a namespace, so a namespace without one is still a target for every user who can read it.
 
-- `aliases` (list of strings, optional): Other names agents may use for the namespace, as with a target's [`aliases`](config.md#targets). An alias must not have the form of a namespace ID, and must differ from every other alias ignoring case.
+- `aliases` (list of strings, optional): Other names agents may use for the namespace, as with a target's [`aliases`](config.md#targets). An alias must not have the form of a namespace ID when case is ignored, and must differ from every other alias ignoring case.
 - `payload_handling` (string, default `omit`): How tool responses show the namespace's payloads, one of `omit`, `passthrough` or `decode`, described under [Payloads and `codecs`](config.md#payloads-and-codecs).
 - `codec` (string, required with `payload_handling: decode`): The name of the namespace's codec server in `codecs`.
 - `workflows` (list, optional): The workflows that agents may start on the namespace with `start_workflow`, as with a target's [`workflows`](config.md#targets). With `allow_writes: true`, every user who can read the namespace may start them, wherever Temporal allows it.

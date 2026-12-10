@@ -1,6 +1,6 @@
 # Config reference
 
-`temporal-mcp` reads its configuration from one YAML file, passed with `--config`, and rejects any key it does not know. In HTTP mode, the default, the server serves MCP over HTTP or HTTPS to many users and can authenticate them. In `--stdio` mode it serves the one agent (the AI application, an MCP client) that launches it, over stdin and stdout. [`examples/`](../examples) has a working config for each mode. A config with a top-level `token_exchange` section, where users sign in through Temporal Cloud and see the namespaces they can read, has its own layout, described in the [token exchange config reference](token-exchange-config.md).
+`temporal-mcp` reads its configuration from one YAML file, passed with `--config`, and rejects any key it does not know. In HTTP mode, the default, the server serves MCP over HTTP or HTTPS to many users and can authenticate them. In `--stdio` mode it serves the one agent (the AI application, an MCP client) that launches it, over stdin and stdout. [`examples/`](../examples) has a working config for each mode. You may also choose to have a top-level `token_exchange` section, where users sign in through Temporal Cloud instead. Read more about its advantages in the [token exchange config reference](token-exchange-config.md).
 
 ## Config file layout
 

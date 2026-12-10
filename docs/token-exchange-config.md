@@ -2,7 +2,7 @@
 
 With a token exchange config, users sign in through Temporal Cloud and `temporal-mcp` calls Temporal as each of them, so each user sees and uses only the Temporal Cloud namespaces they can read, and the server holds no API key or certificate of its own. To set up token exchange for your account, contact your Temporal representative.
 
-A config file with a top-level `token_exchange` section is a token exchange config. It has `token_exchange` and `namespaces` in place of the `targets`, `auth` and `authorization` sections of the [config reference](config.md), and the server rejects those three like any other key it does not know. The server does not start with a token exchange config in `--stdio` mode. [`examples/http-token-exchange-config.yaml`](../examples/http-token-exchange-config.yaml) shows a complete config.
+A config file with a top-level `token_exchange` section is a token exchange config. It has `token_exchange` and `namespaces` in place of the `targets`, `auth` and `authorization` sections of the [config reference](config.md). The server does not start with a token exchange config in `--stdio` mode. [`examples/http-token-exchange-config.yaml`](../examples/http-token-exchange-config.yaml) shows a complete config.
 
 ## Config file layout
 
@@ -39,26 +39,20 @@ listen: <host:port>
 [ shutdown_timeout: <duration> | default = 8s ]
 ```
 
-The notation and the types are those of the [config reference](config.md#config-file-layout).
+See the [config reference](config.md#config-file-layout) for the notation and types.
 
 ## `token_exchange`
 
-Required. Every request to `/mcp` must carry a valid access token from Temporal Cloud's identity provider, whose issuer is `https://login.tmprl.cloud/`. `resource`, `audience` and `required_scopes` are required and mean what they do in [`auth`](config.md#auth), and the server's protected resource metadata tells agents to sign in at that issuer and request `required_scopes`.
+Required. Every request to `/mcp` must carry a valid access token from Temporal Cloud's identity provider, whose issuer is `https://login.tmprl.cloud/`. `resource`, `audience` and `required_scopes` are required and mean what they do in [`auth`](config.md#auth).
 
-- `client_id` (string, required): The server's client ID at Temporal Cloud's identity provider, which the server authenticates as to exchange tokens.
+- `client_id` (string, required): The server's client ID at Temporal Cloud's identity provider.
 - `private_key` (secret, required): Where to read that client's PEM RSA private key, in PKCS #1 or PKCS #8 form. The server does not start if it cannot read or parse the key.
 
-To call Temporal as a user, the server exchanges the user's access token for a Temporal token ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)), authenticating as `client_id` with a JWT that it signs with `private_key` using RS256 ([RFC 7523](https://www.rfc-editor.org/rfc/rfc7523)). It sends that token with each Temporal call it makes for the user, as it would an API key, including its calls to the Temporal Cloud Ops API. When an exchange fails, the server logs the cause, and [Interpreting Failures](identity-and-access.md#interpreting-failures) describes what the user sees.
+When a token exchange fails, the server logs the cause, and [Interpreting Failures](identity-and-access.md#interpreting-failures) describes what the user sees.
 
 ## Each user's targets
 
-A user's targets are the Temporal Cloud namespaces they can read. Each target is named by its namespace ID, such as `payments-prod.a1b2c`, has the namespace's description in Temporal Cloud, and takes its other settings from its entry in [`namespaces`](#namespaces).
-
-`list_available_targets` lists the namespaces that the Cloud Ops API returns for the user's Temporal token, keeping those that are active or being updated, accept API keys and not mTLS, and on which a `DescribeNamespace` call as the user succeeds. If `DescribeNamespace` fails for a reason other than a permission denial, such as a timeout, the server also leaves the namespace out and logs the cause, and the result has `complete: false` with an `error` that names the first such namespace. If the token exchange or the Cloud Ops API call fails, `list_available_targets` fails.
-
-Other tools don't use that list. A tool call names a namespace by its ID or an alias, and the server sends it with the user's Temporal token straight to `<namespace ID>.tmprl.cloud:7233`, or to the entry's `address`, so Temporal decides whether the user may make it. A namespace the user can't read returns `permission_denied`, a name that is neither a namespace ID nor an alias returns `not_found`, and a namespace that allows mTLS can't be used, because its endpoint takes no API keys.
-
-`list_startable_workflows`, `start_workflow` and `check_connection` use a namespace's `workflows` and `codec` only after `DescribeNamespace` on it succeeds, so a user who can't read a namespace never sees its workflows or reaches its codec server.
+Each user's targets are the Temporal Cloud namespaces they can read that are active or being updated and accept API keys but not mTLS. A target's name is its namespace ID, such as `payments-prod.a1b2c`, its description is the one the namespace has in Temporal Cloud, and its other settings come from its entry in [`namespaces`](#namespaces). Temporal Cloud decides what each user can do on a namespace, and the server uses a namespace's `workflows` and `codec` only for users who can read it.
 
 ## `namespaces`
 

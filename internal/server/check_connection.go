@@ -41,7 +41,7 @@ type stage struct {
 	Reason    *string `json:"reason"`
 }
 
-func checkConnection(cfg *config.Config, clients *temporal.Clients, payloads *payload.Renderer) mcp.ToolHandlerFor[checkConnectionInput, envelope[connectionCheck]] {
+func checkConnection(cfg *config.Config, clients *temporal.Clients, payloads *payload.Renderer, source targetSource) mcp.ToolHandlerFor[checkConnectionInput, envelope[connectionCheck]] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in checkConnectionInput) (*mcp.CallToolResult, envelope[connectionCheck], error) {
 		t, err := lookupTarget(ctx, cfg, in.Target)
 		if err != nil {
@@ -67,9 +67,8 @@ func checkConnection(cfg *config.Config, clients *temporal.Clients, payloads *pa
 		}
 		codec := stage{Name: "codec", Status: "skipped", Reason: new("not run because the target has no codec")}
 		switch {
-		// With a token exchange config, the codec server is checked only for a caller that Temporal Cloud lets read the
-		// namespace.
-		case cfg.TokenExchange != nil && namespace.Status != "ok":
+		// With a source that checks reads, the namespace stage is the read check, which the codec stage needs to pass.
+		case source.checksRead() && namespace.Status != "ok":
 			codec.Reason = new("not run because the namespace stage did not succeed")
 		case t.Codec == "":
 		default:

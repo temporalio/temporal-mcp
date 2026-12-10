@@ -27,14 +27,14 @@ type startableWorkflow struct {
 	InputSchema []any   `json:"input_schema"`
 }
 
-func listStartableWorkflows(cfg *config.Config, clients *temporal.Clients) mcp.ToolHandlerFor[listStartableWorkflowsInput, envelope[startableWorkflowList]] {
+func listStartableWorkflows(cfg *config.Config, clients *temporal.Clients, source targetSource) mcp.ToolHandlerFor[listStartableWorkflowsInput, envelope[startableWorkflowList]] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in listStartableWorkflowsInput) (*mcp.CallToolResult, envelope[startableWorkflowList], error) {
 		var none envelope[startableWorkflowList]
 		t, err := lookupTarget(ctx, cfg, in.Target)
 		if err != nil {
 			return nil, none, err
 		}
-		if err := checkReadable(ctx, cfg, clients, t); err != nil {
+		if err := source.checkRead(ctx, clients, t); err != nil {
 			return nil, none, err
 		}
 		list := startableWorkflowList{Workflows: []startableWorkflow{}}

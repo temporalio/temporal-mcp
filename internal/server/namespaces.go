@@ -12,7 +12,6 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/cloud-sdk/api/cloudservice/v1"
 	resourcepb "go.temporal.io/cloud-sdk/api/resource/v1"
-	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/peer"
 
@@ -30,38 +29,37 @@ var listAvailableTargetsRPCs = []string{cloudservice.CloudService_GetNamespaces_
 // replace it.
 var namespaceAddress = func(id string) string { return id + ".tmprl.cloud:7233" }
 
-// targetName returns the name of the target that a tool call's target argument arg names in cfg: with a token exchange
-// config, arg itself if it is a namespace ID, and otherwise the name of the target that cfg.Lookup finds. It returns
-// false if arg names no target.
-func targetName(cfg *config.Config, arg string) (string, bool) {
-	if cfg.TokenExchange != nil && config.NamespaceID.MatchString(arg) {
+// cloudNamespaces finds a tool call's targets among the Temporal Cloud namespaces, with the settings that a token
+// exchange config gives them. A tool call goes to the namespace it names with the caller's own Temporal token, and
+// Temporal Cloud decides whether the caller may use it.
+type cloudNamespaces struct{}
+
+// name returns arg if it is a namespace ID, and otherwise the name of the namespace that has the alias arg in cfg.
+func (cloudNamespaces) name(cfg *config.Config, arg string) (string, bool) {
+	if config.NamespaceID.MatchString(arg) {
 		return arg, true
 	}
-	t, ok := cfg.Lookup(arg)
-	if !ok {
-		return "", false
-	}
-	return t.Name, true
+	return configTargets{}.name(cfg, arg)
 }
 
-// namespaceView returns the view of sn, with a token exchange config, for the tool call req: its one target is the
-// namespace that targetName finds for req's target argument, and has a client.
-// It returns sn if req has no target argument, and a view with no targets if the argument names no namespace.
-func namespaceView(ctx context.Context, sn *snapshot, req *mcp.CallToolRequest) (*snapshot, error) {
+// view returns sn narrowed for the tool call req: its one target is the namespace that name finds for req's target
+// argument, and has a client. It returns sn if req has no target argument, and sn narrowed to no targets if the
+// argument names no namespace.
+func (c cloudNamespaces) view(ctx context.Context, sn *snapshot, req *mcp.CallToolRequest) (*snapshot, error) {
 	arg := targetArgument(req)
 	if arg == nil {
 		return sn, nil
 	}
-	id, ok := targetName(sn.cfg, *arg)
+	id, ok := c.name(sn.cfg, *arg)
 	if !ok {
-		return sn.view(nil, sn.clients), nil
+		return sn.narrowed(nil, sn.clients), nil
 	}
 	t := namespaceTarget(sn.cfg, id)
 	clients, err := sn.clients.Namespace(ctx, t)
 	if err != nil {
 		return nil, temporalError(err, &t, &peer.Peer{}, temporalServer)
 	}
-	return sn.view([]config.Target{t}, clients), nil
+	return sn.narrowed([]config.Target{t}, clients), nil
 }
 
 // namespaceTarget returns cfg's target for the namespace with the given ID or, if cfg has none, a target with no
@@ -76,12 +74,12 @@ func namespaceTarget(cfg *config.Config, id string) config.Target {
 	return t
 }
 
-// readableNamespaces returns the namespaces that listNamespaces returns, less those whose DescribeNamespace call fails.
-// It logs each failure other than a denial, and returns the first as a toolError that names its namespace. Its error,
-// with which it logs nothing, is that of GetNamespaces, ctx's if ctx is done once the DescribeNamespace calls return, or
-// else that of a DescribeNamespace call for which the caller's access token could not be exchanged. That failure is the
-// caller's and not the namespace's, so it also stops the other calls.
-func readableNamespaces(ctx context.Context, sn *snapshot, logger *slog.Logger) ([]config.Target, *toolError, error) {
+// list returns the namespaces that listNamespaces returns, less those whose DescribeNamespace call fails. It logs each
+// failure other than a denial, and returns the first as a toolError that names its namespace. Its error, with which it
+// logs nothing, is that of GetNamespaces, ctx's if ctx is done once the DescribeNamespace calls return, or else that of
+// a DescribeNamespace call for which the caller's access token could not be exchanged. That failure is the caller's
+// and not the namespace's, so it also stops the other calls.
+func (c cloudNamespaces) list(ctx context.Context, sn *snapshot, logger *slog.Logger) ([]config.Target, *toolError, error) {
 	listed, err := listNamespaces(ctx, sn)
 	if err != nil {
 		return nil, nil, err
@@ -122,7 +120,7 @@ func readableNamespaces(ctx context.Context, sn *snapshot, logger *slog.Logger) 
 				errs[i] = temporalError(err, t, &peer.Peer{}, temporalServer)
 				return
 			}
-			if errs[i] = describeNamespace(ctx, clients.Client(t.Name), t); exchangeFailed(errs[i]) {
+			if errs[i] = c.checkRead(ctx, clients, t); exchangeFailed(errs[i]) {
 				stop()
 			}
 		})
@@ -189,18 +187,11 @@ func exchangeFailed(err error) bool {
 	return errors.As(err, &te) && te.Message == temporal.TokenExchangeFailed
 }
 
-func describeNamespace(ctx context.Context, cl client.Client, t *config.Target) error {
+func (cloudNamespaces) checkRead(ctx context.Context, clients *temporal.Clients, t *config.Target) error {
 	_, err := callTemporal(ctx, t, func(ctx context.Context, opts ...grpc.CallOption) (*workflowservice.DescribeNamespaceResponse, error) {
-		return cl.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: t.Namespace}, opts...)
+		return clients.Client(t.Name).WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: t.Namespace}, opts...)
 	})
 	return err
 }
 
-// checkReadable returns, with a token exchange config, the error of DescribeNamespace on t, so that a tool uses t's
-// workflows and codec from config only for a caller that Temporal Cloud lets read t.
-func checkReadable(ctx context.Context, cfg *config.Config, clients *temporal.Clients, t *config.Target) error {
-	if cfg.TokenExchange == nil {
-		return nil
-	}
-	return describeNamespace(ctx, clients.Client(t.Name), t)
-}
+func (cloudNamespaces) checksRead() bool { return true }

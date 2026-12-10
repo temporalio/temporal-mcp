@@ -170,7 +170,7 @@ func TestCheckConnectionFailureReasons(t *testing.T) {
 				workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
 			}, []string{"a"})
 
-			_, env, err := checkConnection(cfg, clients, newRenderer(t, cfg, slog.New(slog.DiscardHandler)))(ctx, nil, checkConnectionInput{Target: "a"})
+			_, env, err := checkConnection(cfg, clients, newRenderer(t, cfg, slog.New(slog.DiscardHandler)), configTargets{})(ctx, nil, checkConnectionInput{Target: "a"})
 			if err != nil {
 				t.Fatal(err)
 			}

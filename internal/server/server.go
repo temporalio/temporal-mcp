@@ -14,7 +14,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 
@@ -140,7 +139,7 @@ func addTools(s *toolServer) []string {
 		workflowservice.WorkflowService_GetSystemInfo_FullMethodName,
 		workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[checkConnectionInput, envelope[connectionCheck]] {
-		return checkConnection(sn.cfg, sn.clients, sn.payloads)
+		return checkConnection(sn.cfg, sn.clients, sn.payloads, sn.source)
 	})), addTool(s, &mcp.Tool{
 		Name:         "get_workflows",
 		Description:  fmt.Sprintf("Get the current state of up to %d workflow runs: for each item of workflows, the run its run_id names, or the workflow's latest run if run_id is omitted. For a closed run, also its result if it completed, or the failure its close event records; a timed-out run has no failure, only status TimedOut. result has an entry for each item of workflows, in the order given. An item that the Temporal server reports not found or invalid, such as an unknown workflow or a malformed run_id, gets an error in its entry and no run, while the other entries are unaffected. Any other error reading an item fails the whole call, and its message starts with the item's path, such as workflows[3].", maxListItems),
@@ -217,7 +216,7 @@ func addTools(s *toolServer) []string {
 	}, []string{
 		workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[listStartableWorkflowsInput, envelope[startableWorkflowList]] {
-		return listStartableWorkflows(sn.cfg, sn.clients)
+		return listStartableWorkflows(sn.cfg, sn.clients, sn.source)
 	})), addTool(s, &mcp.Tool{
 		Name:        "start_workflow",
 		Description: "Start a run of workflow_type under workflow_id, with input, an array of JSON values, as the workflow's arguments in order. workflow_type must be one that list_startable_workflows lists for the target, and the run starts on the task queue listed with it; any other workflow type starts no run and returns error not_found. If a run of workflow_id is running, workflow_id_conflict_policy decides what happens: fail, the default, starts no run and returns error already_started, whose message gives the running run's run_id; use_existing starts no run and returns the running run, with started false. If workflow_id's latest run has closed, workflow_id_reuse_policy decides whether a new run may start: allow_duplicate, the default, always; allow_duplicate_failed_only, only if that run failed, timed out, was canceled or was terminated; reject_duplicate, never. When it may not, no run starts and the call returns error already_started with the closed run's run_id. The run makes no progress until a worker polls its task queue. If a call fails with error timeout, temporal_unavailable or server_shutting_down, the run may have started: check workflow_id with get_workflows before calling again.",
@@ -226,7 +225,7 @@ func addTools(s *toolServer) []string {
 		workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
 		workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[startWorkflowInput, envelope[startWorkflowResult]] {
-		return startWorkflow(sn.cfg, sn.clients, sn.payloads)
+		return startWorkflow(sn.cfg, sn.clients, sn.payloads, sn.source)
 	}))}
 }
 
@@ -342,14 +341,11 @@ type targetInfo struct {
 
 func listAvailableTargets(sn *snapshot, logger *slog.Logger) mcp.ToolHandlerFor[struct{}, envelope[targetList]] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, envelope[targetList], error) {
-		list := targetList{Targets: []targetInfo{}}
-		targets := slices.DeleteFunc(slices.Clone(sn.cfg.Targets), func(t config.Target) bool { return !slices.Contains(toolTargets(ctx), t.Name) })
-		if sn.cfg.TokenExchange != nil {
-			var err error
-			if targets, list.Error, err = readableNamespaces(ctx, sn, logger); err != nil {
-				return nil, envelope[targetList]{}, err
-			}
+		targets, listErr, err := sn.source.list(ctx, sn, logger)
+		if err != nil {
+			return nil, envelope[targetList]{}, err
 		}
+		list := targetList{Targets: []targetInfo{}, Error: listErr}
 		for _, t := range targets {
 			aliases := t.Aliases
 			if aliases == nil {

@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -14,31 +15,54 @@ import (
 	"github.com/temporalio/temporal-mcp/internal/temporal"
 )
 
-// A snapshot is a config with the clients and payload renderer for its targets, the names of its targets, and the
-// search attribute names that its tool calls listed.
+// A snapshot is a config with the clients and payload renderer for its targets, the source in which its tool calls
+// find their targets, the names of its targets, and the search attribute names that its tool calls listed.
 type snapshot struct {
 	cfg      *config.Config
 	clients  *temporal.Clients
 	payloads *payload.Renderer
+	source   targetSource
 	targets  []string
 	names    *searchAttributeNames
 	// holders counts the tool calls that hold the snapshot.
 	holders sync.WaitGroup
 }
 
+// A targetSource is where a snapshot's tool calls find their targets: configTargets finds them among the targets of a
+// config with targets, and cloudNamespaces, for a token exchange config, among the Temporal Cloud namespaces.
+type targetSource interface {
+	// name returns the name of the target that a tool call's target argument arg names under cfg, or false if it
+	// names none.
+	name(cfg *config.Config, arg string) (string, bool)
+	// view returns the snapshot that the tool call req uses in place of sn, or else the error that fails the call.
+	view(ctx context.Context, sn *snapshot, req *mcp.CallToolRequest) (*snapshot, error)
+	// list returns the targets that list_available_targets lists for the tool call in ctx and, if it could not find
+	// them all, the tool error that says why. Its error fails the call.
+	list(ctx context.Context, sn *snapshot, logger *slog.Logger) ([]config.Target, *toolError, error)
+	// checkRead returns nil if a tool call may read t, and so use its workflows and codec from config, or else the
+	// error of the DescribeNamespace call on t that checks it.
+	checkRead(ctx context.Context, clients *temporal.Clients, t *config.Target) error
+	// checksRead reports whether checkRead calls DescribeNamespace.
+	checksRead() bool
+}
+
 func newSnapshot(cfg *config.Config, clients *temporal.Clients, payloads *payload.Renderer) *snapshot {
-	sn := &snapshot{cfg: cfg, clients: clients, payloads: payloads, targets: make([]string, len(cfg.Targets)), names: &searchAttributeNames{}}
+	var source targetSource = configTargets{}
+	if cfg.TokenExchange != nil {
+		source = cloudNamespaces{}
+	}
+	sn := &snapshot{cfg: cfg, clients: clients, payloads: payloads, source: source, targets: make([]string, len(cfg.Targets)), names: &searchAttributeNames{}}
 	for i, t := range cfg.Targets {
 		sn.targets[i] = t.Name
 	}
 	return sn
 }
 
-// view returns sn as one tool call sees it, with targets as its targets and clients as its clients.
-func (sn *snapshot) view(targets []config.Target, clients *temporal.Clients) *snapshot {
+// narrowed returns sn as one tool call sees it, with targets as its targets and clients as its clients.
+func (sn *snapshot) narrowed(targets []config.Target, clients *temporal.Clients) *snapshot {
 	cfg := *sn.cfg
 	cfg.Targets = targets
-	v := &snapshot{cfg: &cfg, clients: clients, payloads: sn.payloads, names: sn.names}
+	v := &snapshot{cfg: &cfg, clients: clients, payloads: sn.payloads, source: sn.source, names: sn.names}
 	for _, t := range targets {
 		v.targets = append(v.targets, t.Name)
 	}

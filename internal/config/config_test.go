@@ -22,22 +22,9 @@ targets:
     namespace: prod.abc12
 `
 
-func TestParseValid(t *testing.T) {
-	cfg, err := Parse([]byte("listen: 127.0.0.1:8080\nshutdown_timeout: 25s\n"+validTargets+`
-  - {name: staging, description: Staging., address: "staging:7233", tls_server_name: staging.example.com, namespace: staging, tls: {cert_file: staging.crt, key_file: staging.key}, payload_handling: decode, codec: payments}
-  - {name: dev, description: Dev., address: "dev:7233", tls_server_name: dev.example.com, namespace: dev, api_key: {file: dev.key}, codec: payments}
-  - name: orders
-    description: Orders.
-    address: orders:7233
-    namespace: orders
-    workflows:
-      - type: OrderBackfillWorkflow
-        task_queue: orders
-        description: Re-runs fulfillment for a list of order IDs.
-        input_schema: [{type: object, required: [order_ids], properties: {order_ids: {type: array, items: {type: string}}}}]
-      - {type: OrderWorkflow, task_queue: orders}
-      - {type: OrderReportWorkflow, task_queue: reports, input_schema: [{type: string, format: date, default: 2026-01-01}]}
-      - file: workflow.yaml
+// validSettings sets settings that config files of both kinds have, which parse from testdata as wantSettings.
+const validSettings = `listen: 127.0.0.1:8080
+shutdown_timeout: 25s
 codecs:
   payments:
     endpoint: http://{namespace}.codec.internal
@@ -52,11 +39,21 @@ codecs:
 listen_tls: {cert_file: tls.crt, key_file: /etc/temporal-mcp/tls.key}
 audit_log_file: audit.log
 error_log_file: error.log
-`), "testdata")
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings := Settings{
+`
+
+// orderWorkflows are the workflows of a target or namespace, which parse from testdata as wantOrderWorkflows.
+const orderWorkflows = `    workflows:
+      - type: OrderBackfillWorkflow
+        task_queue: orders
+        description: Re-runs fulfillment for a list of order IDs.
+        input_schema: [{type: object, required: [order_ids], properties: {order_ids: {type: array, items: {type: string}}}}]
+      - {type: OrderWorkflow, task_queue: orders}
+      - {type: OrderReportWorkflow, task_queue: reports, input_schema: [{type: string, format: date, default: 2026-01-01}]}
+      - file: workflow.yaml
+`
+
+var (
+	wantSettings = Settings{
 		Listen:          "127.0.0.1:8080",
 		ListenTLS:       &Certificate{CertFile: "testdata/tls.crt", KeyFile: "/etc/temporal-mcp/tls.key"},
 		ShutdownTimeout: 25 * time.Second,
@@ -72,7 +69,7 @@ error_log_file: error.log
 		AuditLogFile: "testdata/audit.log",
 		ErrorLogFile: "testdata/error.log",
 	}
-	orders := TargetSettings{Workflows: []Workflow{{
+	wantOrderWorkflows = TargetSettings{Workflows: []Workflow{{
 		Type:        "OrderBackfillWorkflow",
 		TaskQueue:   "orders",
 		Description: "Re-runs fulfillment for a list of order IDs.",
@@ -90,8 +87,22 @@ error_log_file: error.log
 		TaskQueue:   "orders",
 		InputSchema: []any{map[string]any{"type": "string", "format": "date", "default": "2026-01-01"}},
 	}}}
+)
+
+func TestParseValid(t *testing.T) {
+	cfg, err := Parse([]byte(validSettings+validTargets+`
+  - {name: staging, description: Staging., address: "staging:7233", tls_server_name: staging.example.com, namespace: staging, tls: {cert_file: staging.crt, key_file: staging.key}, payload_handling: decode, codec: payments}
+  - {name: dev, description: Dev., address: "dev:7233", tls_server_name: dev.example.com, namespace: dev, api_key: {file: dev.key}, codec: payments}
+  - name: orders
+    description: Orders.
+    address: orders:7233
+    namespace: orders
+`+orderWorkflows), "testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := &Config{
-		Settings: settings,
+		Settings: wantSettings,
 		Targets: []Target{{
 			Name:           "prod",
 			TargetSettings: TargetSettings{Aliases: []string{"production"}},
@@ -119,16 +130,16 @@ error_log_file: error.log
 			Description:    "Orders.",
 			Address:        "orders:7233",
 			Namespace:      "orders",
-			TargetSettings: orders,
+			TargetSettings: wantOrderWorkflows,
 		}},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("Parse = %+v, want %+v", cfg, want)
 	}
+}
 
-	cfg, err = Parse([]byte(`listen: 127.0.0.1:8080
-shutdown_timeout: 25s
-token_exchange:
+func TestParseTokenExchange(t *testing.T) {
+	cfg, err := Parse([]byte(validSettings+`token_exchange:
   resource: https://mcp.example.com/mcp
   audience: https://mcp.example.com/mcp
   required_scopes: [temporal.read]
@@ -138,36 +149,14 @@ namespaces:
   prod.abc12: {aliases: [production], address: vpce-1.example.com:7233}
   staging.abc12: {payload_handling: decode, codec: payments}
   orders.abc12:
-    workflows:
-      - type: OrderBackfillWorkflow
-        task_queue: orders
-        description: Re-runs fulfillment for a list of order IDs.
-        input_schema: [{type: object, required: [order_ids], properties: {order_ids: {type: array, items: {type: string}}}}]
-      - {type: OrderWorkflow, task_queue: orders}
-      - {type: OrderReportWorkflow, task_queue: reports, input_schema: [{type: string, format: date, default: 2026-01-01}]}
-      - file: workflow.yaml
-codecs:
-  payments:
-    endpoint: http://{namespace}.codec.internal
-    allow_plain_http: true
-    authorization_header: {env: CODEC_AUTHORIZATION}
-  local:
-    endpoint: http://localhost:8081/{namespace}
-  secure:
-    endpoint: https://codec.example.com/{namespace}
-    allow_plain_http: true
-    authorization_header: {file: codec-authorization}
-listen_tls: {cert_file: tls.crt, key_file: /etc/temporal-mcp/tls.key}
-audit_log_file: audit.log
-error_log_file: error.log
-`), "testdata")
+`+orderWorkflows), "testdata")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = &Config{
-		Settings: settings,
+	want := &Config{
+		Settings: wantSettings,
 		Targets: []Target{
-			{Name: "orders.abc12", Namespace: "orders.abc12", TargetSettings: orders},
+			{Name: "orders.abc12", Namespace: "orders.abc12", TargetSettings: wantOrderWorkflows},
 			{Name: "prod.abc12", Address: "vpce-1.example.com:7233", Namespace: "prod.abc12", TargetSettings: TargetSettings{Aliases: []string{"production"}}},
 			{Name: "staging.abc12", Namespace: "staging.abc12", TargetSettings: TargetSettings{PayloadHandling: PayloadDecode, Codec: "payments"}},
 		},
@@ -181,7 +170,7 @@ error_log_file: error.log
 		},
 	}
 	if !reflect.DeepEqual(cfg, want) {
-		t.Errorf("Parse of a token exchange config = %+v, want %+v", cfg, want)
+		t.Errorf("Parse = %+v, want %+v", cfg, want)
 	}
 }
 
@@ -409,12 +398,31 @@ func TestLookup(t *testing.T) {
 	}
 }
 
+// An invalidConfig is a config file that Parse rejects with an error that contains each of want.
+type invalidConfig struct {
+	name, yaml string
+	want       []string
+}
+
+// parseInvalid checks that Parse rejects each config.
+func parseInvalid(t *testing.T, configs []invalidConfig) {
+	for _, tt := range configs {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Parse([]byte(tt.yaml), "testdata")
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestParseInvalid(t *testing.T) {
-	tests := []struct {
-		name string
-		yaml string
-		want []string
-	}{
+	parseInvalid(t, []invalidConfig{
 		{
 			name: "empty",
 			yaml: "",
@@ -804,44 +812,6 @@ func TestParseInvalid(t *testing.T) {
 			want: []string{"authorization: required with an auth section"},
 		},
 		{
-			name: "token exchange config with keys of the other schema",
-			yaml: "listen: 0.0.0.0:8443\ntoken_exchange: {resource: https://mcp.example.com/mcp, issuer: https://idp.example.com, audience: a, required_scopes: [s], client_id: c, private_key: {file: k}}\n" +
-				validTargets + validAuthorization + "namespaces:\n  a.acct: {description: x, tls_server_name: a}\n",
-			want: []string{
-				"field issuer not found in type config.TokenExchange",
-				"field targets not found in type config.tokenExchangeFile",
-				"field authorization not found in type config.tokenExchangeFile",
-				"field description not found in type config.NamespaceSettings",
-				"field tls_server_name not found in type config.NamespaceSettings",
-			},
-		},
-		{
-			name: "token exchange config with blank and bad fields",
-			yaml: `listen: 0.0.0.0:8443
-token_exchange:
-  client_id: " "
-namespaces:
-  aa.acct: {aliases: [BB.ACCT, "ſtore.acct1", Store.acct1, "\u212Aey.acct1"], address: vpce.example.com}
-  bb.acct: {codec: missing}
-  payments-prod: {}
-`,
-			want: []string{
-				"token_exchange: client_id is required",
-				`namespaces: "aa.acct": address: address vpce.example.com: missing port`,
-				`namespaces: "aa.acct": alias "BB.ACCT" has the form of a namespace ID when case is ignored`,
-				`namespaces: "aa.acct": alias "ſtore.acct1" has the form of a namespace ID when case is ignored`,
-				`namespaces: "aa.acct": alias "Store.acct1" has the form of a namespace ID when case is ignored`,
-				"namespaces: \"aa.acct\": alias \"\u212Aey.acct1\" has the form of a namespace ID when case is ignored",
-				`namespaces: "bb.acct": codec "missing" is not one of codecs`,
-				`namespaces: "payments-prod": not a namespace ID`,
-			},
-		},
-		{
-			name: "token exchange with no value",
-			yaml: "listen: 0.0.0.0:8443\ntoken_exchange:\n",
-			want: []string{"token_exchange: resource is required", "token_exchange: audience is required", "token_exchange: client_id is required", "token_exchange: private_key: exactly one of env or file is required"},
-		},
-		{
 			name: "authorization without auth",
 			yaml: "listen: 127.0.0.1:8080\n" + validTargets + validAuthorization,
 			want: []string{"authorization: not allowed without an auth section"},
@@ -923,11 +893,6 @@ namespaces:
 			want: []string{"targets[0]: workflows[0]: file: not allowed with other fields, which go in the file"},
 		},
 		{
-			name: "workflow files with another field in two namespaces",
-			yaml: "listen: 0.0.0.0:8443\ntoken_exchange: {}\nnamespaces:\n  b.acct: {workflows: [{file: workflow.json, task_queue: orders}]}\n  a.acct: {workflows: [{file: workflow.json, task_queue: orders}]}\n",
-			want: []string{`namespaces: "a.acct": workflows[0]: file: not allowed with other fields, which go in the file`},
-		},
-		{
 			name: "workflow file with an empty type",
 			yaml: "listen: 127.0.0.1:8080\n" + validTargets + "    workflows: [{file: workflow.json, type: \"\"}]\n",
 			want: []string{"targets[0]: workflows[0]: file: not allowed with other fields, which go in the file"},
@@ -983,18 +948,53 @@ namespaces:
 				"targets[0]: namespace is required",
 			},
 		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := Parse([]byte(tt.yaml), "testdata")
-			if err == nil {
-				t.Fatal("want an error")
-			}
-			for _, want := range tt.want {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q does not contain %q", err, want)
-				}
-			}
-		})
-	}
+	})
+}
+
+func TestParseTokenExchangeInvalid(t *testing.T) {
+	parseInvalid(t, []invalidConfig{
+		{
+			name: "token exchange config with keys of the other schema",
+			yaml: "listen: 0.0.0.0:8443\ntoken_exchange: {resource: https://mcp.example.com/mcp, issuer: https://idp.example.com, audience: a, required_scopes: [s], client_id: c, private_key: {file: k}}\n" +
+				validTargets + validAuthorization + "namespaces:\n  a.acct: {description: x, tls_server_name: a}\n",
+			want: []string{
+				"field issuer not found in type config.TokenExchange",
+				"field targets not found in type config.tokenExchangeFile",
+				"field authorization not found in type config.tokenExchangeFile",
+				"field description not found in type config.NamespaceSettings",
+				"field tls_server_name not found in type config.NamespaceSettings",
+			},
+		},
+		{
+			name: "token exchange config with blank and bad fields",
+			yaml: `listen: 0.0.0.0:8443
+token_exchange:
+  client_id: " "
+namespaces:
+  aa.acct: {aliases: [BB.ACCT, "ſtore.acct1", Store.acct1, "\u212Aey.acct1"], address: vpce.example.com}
+  bb.acct: {codec: missing}
+  payments-prod: {}
+`,
+			want: []string{
+				"token_exchange: client_id is required",
+				`namespaces: "aa.acct": address: address vpce.example.com: missing port`,
+				`namespaces: "aa.acct": alias "BB.ACCT" has the form of a namespace ID when case is ignored`,
+				`namespaces: "aa.acct": alias "ſtore.acct1" has the form of a namespace ID when case is ignored`,
+				`namespaces: "aa.acct": alias "Store.acct1" has the form of a namespace ID when case is ignored`,
+				"namespaces: \"aa.acct\": alias \"\u212Aey.acct1\" has the form of a namespace ID when case is ignored",
+				`namespaces: "bb.acct": codec "missing" is not one of codecs`,
+				`namespaces: "payments-prod": not a namespace ID`,
+			},
+		},
+		{
+			name: "token exchange with no value",
+			yaml: "listen: 0.0.0.0:8443\ntoken_exchange:\n",
+			want: []string{"token_exchange: resource is required", "token_exchange: audience is required", "token_exchange: client_id is required", "token_exchange: private_key: exactly one of env or file is required"},
+		},
+		{
+			name: "workflow files with another field in two namespaces",
+			yaml: "listen: 0.0.0.0:8443\ntoken_exchange: {}\nnamespaces:\n  b.acct: {workflows: [{file: workflow.json, task_queue: orders}]}\n  a.acct: {workflows: [{file: workflow.json, task_queue: orders}]}\n",
+			want: []string{`namespaces: "a.acct": workflows[0]: file: not allowed with other fields, which go in the file`},
+		},
+	})
 }

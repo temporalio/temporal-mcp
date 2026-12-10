@@ -5,14 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -37,24 +35,6 @@ type fakeCloudService struct {
 	err     error
 	// namespaces are those GetNamespaces lists, two to a page.
 	namespaces []*namespacepb.Namespace
-}
-
-func (f *fakeCloudService) GetNamespaces(ctx context.Context, req *cloudservice.GetNamespacesRequest) (*cloudservice.GetNamespacesResponse, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, fmt.Sprintf("GetNamespaces[%s] %s %s", req.GetPageToken(), strings.Join(md.Get("authorization"), ","), strings.Join(md.Get(temporal.ToolCallNameHeader), ",")))
-	f.callIDs = append(f.callIDs, strings.Join(md.Get(temporal.ToolCallIDHeader), ","))
-	if f.err != nil {
-		return nil, f.err
-	}
-	start, _ := strconv.Atoi(req.GetPageToken())
-	end := min(start+2, len(f.namespaces))
-	resp := &cloudservice.GetNamespacesResponse{Namespaces: f.namespaces[start:end]}
-	if end < len(f.namespaces) {
-		resp.NextPageToken = strconv.Itoa(end)
-	}
-	return resp, nil
 }
 
 func (f *fakeCloudService) GetNamespace(ctx context.Context, req *cloudservice.GetNamespaceRequest) (*cloudservice.GetNamespaceResponse, error) {

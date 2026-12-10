@@ -17,6 +17,7 @@ import (
 
 	"github.com/temporalio/temporal-mcp/internal/config"
 	"github.com/temporalio/temporal-mcp/internal/identity"
+	"github.com/temporalio/temporal-mcp/internal/temporal"
 )
 
 type targetsKey struct{}
@@ -27,9 +28,8 @@ type targetsKey struct{}
 // list_available_targets, the targets its caller may use any tool on, under the
 // config of the snapshot that pin gave the request. access maps each tool to
 // "read" or "write". When the server authorizes nothing itself, tools that
-// write require AllowWrites. With a token exchange config, a tool call gets the
-// view of the snapshot that namespaceView gives it, since Temporal Cloud decides
-// which namespaces the caller may use.
+// write require AllowWrites. A tool call gets the view that its snapshot's
+// target source gives it.
 func authorize(access map[string]string) mcp.Middleware {
 	callerGrants := func(sn *snapshot, req mcp.Request) map[string][]string {
 		if !authorizesNothing(sn.cfg) {
@@ -70,23 +70,19 @@ func authorize(access map[string]string) mcp.Middleware {
 				return list, err
 			case *mcp.CallToolRequest:
 				sn := snapshotFrom(ctx)
-				g := callerGrants(sn, req)
-				targets, ok := g[r.Params.Name]
-				if !ok {
+				if _, ok := callerGrants(sn, req)[r.Params.Name]; !ok {
 					if rec := auditRecordFrom(ctx); rec != nil {
 						rec.denied = true
 					}
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("unknown tool %q", r.Params.Name)}
 				}
-				if sn.cfg.TokenExchange != nil {
-					var err error
-					if sn, err = namespaceView(ctx, sn, r); err != nil {
-						return errorResult(err), nil
-					}
-					ctx = context.WithValue(ctx, snapshotKey{}, sn)
-					g = callerGrants(sn, req)
-					targets = g[r.Params.Name]
+				sn, err := sn.source.view(ctx, sn, r)
+				if err != nil {
+					return errorResult(err), nil
 				}
+				ctx = context.WithValue(ctx, snapshotKey{}, sn)
+				g := callerGrants(sn, req)
+				targets := g[r.Params.Name]
 				if r.Params.Name == "list_available_targets" {
 					targets = slices.Concat(slices.Collect(maps.Values(g))...)
 				}
@@ -102,6 +98,32 @@ func toolTargets(ctx context.Context) []string {
 	targets, _ := ctx.Value(targetsKey{}).([]string)
 	return targets
 }
+
+// configTargets finds a tool call's targets among the targets of a config with
+// targets, which the server calls with its own credentials and which authorize
+// gives callers.
+type configTargets struct{}
+
+func (configTargets) name(cfg *config.Config, arg string) (string, bool) {
+	t, ok := cfg.Lookup(arg)
+	if !ok {
+		return "", false
+	}
+	return t.Name, true
+}
+
+func (configTargets) view(_ context.Context, sn *snapshot, _ *mcp.CallToolRequest) (*snapshot, error) {
+	return sn, nil
+}
+
+// list returns the targets that authorize gave the tool call in ctx.
+func (configTargets) list(ctx context.Context, sn *snapshot, _ *slog.Logger) ([]config.Target, *toolError, error) {
+	return slices.DeleteFunc(slices.Clone(sn.cfg.Targets), func(t config.Target) bool { return !slices.Contains(toolTargets(ctx), t.Name) }), nil, nil
+}
+
+func (configTargets) checkRead(context.Context, *temporal.Clients, *config.Target) error { return nil }
+
+func (configTargets) checksRead() bool { return false }
 
 // mayUse reports whether the caller of req may use a read-only tool on the target with the given name.
 func mayUse(cfg *config.Config, req mcp.Request, tool, target string) bool {

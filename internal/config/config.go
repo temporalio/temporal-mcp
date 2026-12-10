@@ -486,7 +486,7 @@ func decode(data []byte, dir string, validate func(*Config, *keyNodes) error) (*
 	for i, t := range keys.Targets {
 		emptyIfPresent(&cfg.Targets[i].APIKey, t.APIKey)
 		emptyIfPresent(&cfg.Targets[i].TLS, t.TLS)
-		if err := decodeWorkflows(fmt.Sprintf("targets[%d]", i), cfg.Targets[i].Workflows, t.Workflows); err != nil {
+		if err := decodeWorkflows(fmt.Sprintf("targets[%d]", i), dir, cfg.Targets[i].Workflows, t.Workflows); err != nil {
 			return nil, err
 		}
 	}
@@ -509,31 +509,48 @@ func parseTokenExchange(data []byte, dir string) (*Config, error) {
 	if err := decodeYAML("config", data, &f, &keys); err != nil {
 		return nil, err
 	}
+	e := &f.TokenExchange
 	f.resolvePaths(dir)
-	resolve(dir, &f.TokenExchange.PrivateKey.File)
+	resolve(dir, &e.PrivateKey.File)
 	if err := f.emptyPresentSections(&keys.settingsKeyNodes); err != nil {
 		return nil, err
 	}
+	cfg := &Config{Settings: f.Settings, Auth: &Auth{Resource: e.Resource, Issuer: temporalCloudIssuer, Audience: e.Audience, RequiredScopes: e.RequiredScopes}, TokenExchange: e}
+	errs := append(f.validateHTTP(true), cfg.Auth.validate("token_exchange")...)
+	if strings.TrimSpace(e.ClientID) == "" {
+		errs = append(errs, errors.New("token_exchange: client_id is required"))
+	}
+	if err := validateSecret("token_exchange: private_key", &e.PrivateKey); err != nil {
+		errs = append(errs, err)
+	}
+	var entries []aliased
 	for _, id := range slices.Sorted(maps.Keys(f.Namespaces)) {
-		n := f.Namespaces[id]
-		n.resolvePaths(dir)
-		if err := decodeWorkflows(fmt.Sprintf("namespaces: %q", id), n.Workflows, keys.Namespaces[id].Workflows); err != nil {
+		n, label := f.Namespaces[id], fmt.Sprintf("namespaces: %q", id)
+		if err := decodeWorkflows(label, dir, n.Workflows, keys.Namespaces[id].Workflows); err != nil {
 			return nil, err
 		}
+		cfg.Targets = append(cfg.Targets, Target{Name: id, Address: n.Address, Namespace: id, TargetSettings: n.TargetSettings})
+		if !NamespaceID.MatchString(id) {
+			errs = append(errs, fmt.Errorf("%s: not a namespace ID, which is the namespace's name, a dot and its account ID, such as payments-prod.a1b2c", label))
+		}
+		for _, alias := range n.Aliases {
+			if NamespaceID.MatchString(foldASCII(alias)) {
+				errs = append(errs, fmt.Errorf("%s: alias %q has the form of a namespace ID when case is ignored, so tool calls could confuse it with the namespace that has that ID", label, alias))
+			}
+		}
+		if n.Address != "" {
+			if err := validateAddress(n.Address); err != nil {
+				errs = append(errs, fmt.Errorf("%s: address: %w", label, err))
+			}
+		}
+		errs = append(errs, n.validate(label, f.Codecs)...)
+		// name is empty, since an alias equal ignoring case to a name with the form of a namespace ID is already an error.
+		entries = append(entries, aliased{label, "this namespace", "", n.Aliases})
 	}
-	if err := f.validate(); err != nil {
+	if err := errors.Join(append(append(errs, aliasConflicts(entries)...), f.Settings.validate())...); err != nil {
 		return nil, err
 	}
-	cfg := &Config{Settings: f.Settings, Auth: f.TokenExchange.auth(), TokenExchange: &f.TokenExchange}
-	for _, id := range slices.Sorted(maps.Keys(f.Namespaces)) {
-		cfg.Targets = append(cfg.Targets, Target{Name: id, Address: f.Namespaces[id].Address, Namespace: id, TargetSettings: f.Namespaces[id].TargetSettings})
-	}
 	return cfg, nil
-}
-
-// auth returns the Auth that checks the access tokens e accepts.
-func (e *TokenExchange) auth() *Auth {
-	return &Auth{Resource: e.Resource, Issuer: temporalCloudIssuer, Audience: e.Audience, RequiredScopes: e.RequiredScopes}
 }
 
 // emptyPresentSections sets the sections of s whose keys k has with no value to empty ones.
@@ -557,10 +574,12 @@ func (s *Settings) emptyPresentSections(k *settingsKeyNodes) error {
 	return nil
 }
 
-// decodeWorkflows reads each workflow's file, if it has one, and decodes each input_schema again from keys, the
-// workflows' key nodes, to keep its timestamps as written. label names the workflows' target or namespace in errors.
-func decodeWorkflows(label string, workflows []Workflow, keys []workflowKeyNodes) error {
+// decodeWorkflows reads each workflow's file, if it has one, with its relative path resolved against dir, and decodes
+// each input_schema again from keys, the workflows' key nodes, to keep its timestamps as written. label names the
+// workflows' target or namespace in errors.
+func decodeWorkflows(label, dir string, workflows []Workflow, keys []workflowKeyNodes) error {
 	for k, w := range keys {
+		resolve(dir, &workflows[k].File)
 		if w.File.Kind != 0 {
 			label := fmt.Sprintf("%s: workflows[%d]: file", label, k)
 			if w.Type.Kind != 0 || w.TaskQueue.Kind != 0 || w.Description.Kind != 0 || w.InputSchema.Kind != 0 {
@@ -591,7 +610,7 @@ func resolve(dir string, paths ...*string) {
 	}
 }
 
-// resolvePaths joins dir to each relative file path in c.
+// resolvePaths joins dir to each relative file path in c but its workflows', which decodeWorkflows resolves.
 func (c *Config) resolvePaths(dir string) {
 	c.Settings.resolvePaths(dir)
 	for i := range c.Targets {
@@ -602,7 +621,6 @@ func (c *Config) resolvePaths(dir string) {
 		if t.TLS != nil {
 			resolve(dir, &t.TLS.CertFile, &t.TLS.KeyFile)
 		}
-		t.resolvePaths(dir)
 	}
 }
 
@@ -616,13 +634,6 @@ func (s *Settings) resolvePaths(dir string) {
 		if codec.AuthorizationHeader != nil {
 			resolve(dir, &codec.AuthorizationHeader.File)
 		}
-	}
-}
-
-// resolvePaths joins dir to the relative path of each workflow file in s.
-func (s TargetSettings) resolvePaths(dir string) {
-	for k := range s.Workflows {
-		resolve(dir, &s.Workflows[k].File)
 	}
 }
 
@@ -897,41 +908,6 @@ func aliasConflicts(entries []aliased) []error {
 		}
 	}
 	return errs
-}
-
-// validate validates a token exchange config file.
-func (f *tokenExchangeFile) validate() error {
-	errs := f.Settings.validateHTTP(true)
-	e := &f.TokenExchange
-	errs = append(errs, e.auth().validate("token_exchange")...)
-	if strings.TrimSpace(e.ClientID) == "" {
-		errs = append(errs, errors.New("token_exchange: client_id is required"))
-	}
-	if err := validateSecret("token_exchange: private_key", &e.PrivateKey); err != nil {
-		errs = append(errs, err)
-	}
-	var entries []aliased
-	for _, id := range slices.Sorted(maps.Keys(f.Namespaces)) {
-		n, label := f.Namespaces[id], fmt.Sprintf("namespaces: %q", id)
-		if !NamespaceID.MatchString(id) {
-			errs = append(errs, fmt.Errorf("%s: not a namespace ID, which is the namespace's name, a dot and its account ID, such as payments-prod.a1b2c", label))
-		}
-		for _, alias := range n.Aliases {
-			if NamespaceID.MatchString(foldASCII(alias)) {
-				errs = append(errs, fmt.Errorf("%s: alias %q has the form of a namespace ID when case is ignored, so tool calls could confuse it with the namespace that has that ID", label, alias))
-			}
-		}
-		if n.Address != "" {
-			if err := validateAddress(n.Address); err != nil {
-				errs = append(errs, fmt.Errorf("%s: address: %w", label, err))
-			}
-		}
-		errs = append(errs, n.validate(label, f.Codecs)...)
-		// name is empty, since an alias equal ignoring case to a name with the form of a namespace ID is already an error.
-		entries = append(entries, aliased{label, "this namespace", "", n.Aliases})
-	}
-	errs = append(errs, aliasConflicts(entries)...)
-	return errors.Join(append(errs, f.Settings.validate())...)
 }
 
 // reservedHeaders are the headers that the server or HTTP sets on a codec request

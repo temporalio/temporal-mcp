@@ -89,6 +89,8 @@ func reloadConfig(s *server.Server, current *atomic.Pointer[config.Config], pars
 
 // checkRestartOnly fails if next changes a field of prev that the server reads only at startup.
 func checkRestartOnly(prev, next *config.Config) error {
+	prevAuth, prevExchange := authSections(prev)
+	nextAuth, nextExchange := authSections(next)
 	var fields []string
 	for _, f := range []struct {
 		name       string
@@ -96,7 +98,8 @@ func checkRestartOnly(prev, next *config.Config) error {
 	}{
 		{"listen", prev.Listen, next.Listen},
 		{"listen_tls", prev.ListenTLS, next.ListenTLS},
-		{"auth", prev.Auth, next.Auth},
+		{"auth", prevAuth, nextAuth},
+		{"token_exchange", prevExchange, nextExchange},
 		{"audit_log_file", prev.AuditLogFile, next.AuditLogFile},
 		{"error_log_file", prev.ErrorLogFile, next.ErrorLogFile},
 	} {
@@ -108,6 +111,14 @@ func checkRestartOnly(prev, next *config.Config) error {
 		return fmt.Errorf("%s: changes take effect only when the server restarts; restart it to apply the config, or undo them to reload the rest", strings.Join(fields, ", "))
 	}
 	return nil
+}
+
+// authSections returns c's auth section or, for a token exchange config, its token_exchange section.
+func authSections(c *config.Config) (*config.Auth, *config.TokenExchange) {
+	if c.TokenExchange != nil {
+		return nil, c.TokenExchange
+	}
+	return c.Auth, nil
 }
 
 // targetChanges returns the names of the targets that next adds to prev, that

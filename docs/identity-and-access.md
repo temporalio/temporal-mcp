@@ -8,7 +8,8 @@ the server needs the same small set of token properties from each one. With
 so the setup for the organization's own identity provider in Components,
 Requirements, Registration and Configuration does not apply, and in
 [Token checks](#token-checks), `iss` must equal `https://login.tmprl.cloud/`
-rather than `auth.issuer`.
+rather than `auth.issuer`, and the audience and scopes are those in the config's
+`token_exchange` section.
 
 For server placement and target credentials, see [Deployment](deployment.md).
 For a complete configuration, see the
@@ -135,18 +136,16 @@ token; depending on the provider, that may be a name or an ID.
 
 ## Token exchange
 
-With `auth.token_exchange`, users sign in through Temporal Cloud instead of the
-organization's identity provider, and the server calls Temporal as each user.
-It exchanges the user's access token for a Temporal token and makes each
-Temporal call with it, so Temporal checks the user's own permissions and the
-server holds no API key or certificate of its own.
+With a [token exchange config](token-exchange-config.md), users sign in through
+Temporal Cloud instead of the organization's identity provider, and the server
+calls Temporal as each user. It exchanges the user's access token for a
+Temporal token and makes each Temporal call with it, so Temporal checks the
+user's own permissions, each user sees only the Temporal Cloud namespaces they
+can read, and the server holds no API key or certificate of its own.
 
 Contact your Temporal representative to set up token exchange for your account.
 [Registration](#registration) does not apply, and neither do profiles
-and rules, so the config has no `authorization` section. Every user can use
-every tool the server offers on every target, as far as their Temporal
-permissions allow. The [config reference](config.md#token_exchange) describes
-the token exchange fields, and the
+and rules. The
 [token exchange example](../examples/http-token-exchange-config.yaml) shows a
 complete config.
 
@@ -177,19 +176,17 @@ complete config.
 - **MCP authorization succeeds, Temporal denies the call:** the tool reports
   permission denied because the target credential lacks the required
   backend permission, such as Write for `start_workflow`.
-- **Temporal Cloud refuses the token exchange:** the tool returns
-  `permission_denied`, and the server log has Temporal Cloud's `error` and
-  `error_description`.
-- **Temporal Cloud rate-limits the token exchange (HTTP 429):** the tool
-  returns `rate_limited`, marked retryable, and the server log has the cause.
-- **The token exchange fails for another reason, such as a Temporal Cloud
-  outage:** the tool returns `temporal_unavailable`, marked retryable, and the
-  server log has the cause.
-- **The token exchange does not finish before the Temporal call times out:**
-  the tool returns `timeout`, marked retryable.
-- **A token exchange fails in `check_connection`:** instead of these codes, the
-  `server` stage fails, and its reason starts with the gRPC code, such as
-  `PermissionDenied` for a refused exchange.
+- **With token exchange, a user misses some namespaces:** with
+  `complete: false`, `list_available_targets` could not describe the namespace
+  its `error` names, and the server log has the cause. Otherwise, check that
+  the user can read the namespace in Temporal Cloud, and that the namespace is
+  active or being updated and accepts API keys and not mTLS, as
+  [Each user's targets](token-exchange-config.md#each-users-targets)
+  describes.
+- **With token exchange, the token exchange fails:** each tool call fails, such
+  as with `permission_denied` when Temporal Cloud refused the exchange, while
+  `check_connection` reports a failed `server` stage. The server log has the
+  cause.
 - **With token exchange, Temporal denies the call:** the tool reports permission
   denied because the user lacks the required permission in Temporal, such as
   Write for `start_workflow`.

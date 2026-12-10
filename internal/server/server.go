@@ -1,7 +1,8 @@
 // Package server exposes the MCP tools as an MCP server, which runs over stdio or, through
 // NewMux, over streamable HTTP. With auth configured, NewMux puts the token check in front
 // of /mcp and serves the protected resource metadata, and an authorization section limits
-// each caller to the tools and targets it gives the caller.
+// each caller to the tools and targets it gives the caller. With a token exchange config,
+// each tool call goes to the Temporal Cloud namespace it names as the caller.
 package server
 
 import (
@@ -13,7 +14,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 
@@ -68,13 +68,14 @@ func boundList(p, key *jsonschema.Schema) {
 var readOnlyAnnotations = &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true}
 
 // A toolServer is an MCP server that knows the access, read or write, and the input schema of each tool addTool adds
-// to it, and the snapshot that each request starts with.
+// to it, the snapshot that each request starts with, and where its errors are logged.
 type toolServer struct {
 	*mcp.Server
 	access  map[string]string
 	inputs  map[string]*jsonschema.Schema
 	mu      sync.Mutex
 	current *snapshot
+	logger  *slog.Logger
 }
 
 // schemaFor returns the schema inferred from T with opts, which may be nil, and panics naming tool and which schema, such as "input", if it cannot.
@@ -126,10 +127,10 @@ func addTool[In, Out any](s *toolServer, def *mcp.Tool, rpcs []string, h mcp.Too
 func addTools(s *toolServer) []string {
 	return []string{addTool(s, &mcp.Tool{
 		Name:        "list_available_targets",
-		Description: "List the Temporal targets you can use, and how tool responses show each one's payloads.",
+		Description: "List the Temporal targets you can use, and how tool responses show each one's payloads. complete is false when this server could not find them all, and error says why.",
 		Annotations: readOnlyAnnotations,
-	}, nil, pinned(func(sn *snapshot) mcp.ToolHandlerFor[struct{}, envelope[targetList]] {
-		return listAvailableTargets(sn.cfg)
+	}, listAvailableTargetsRPCs, pinned(func(sn *snapshot) mcp.ToolHandlerFor[struct{}, envelope[targetList]] {
+		return listAvailableTargets(sn, s.logger)
 	})), addTool(s, &mcp.Tool{
 		Name:        "check_connection",
 		Description: "Check that this server can reach a target's Temporal server and namespace, and its codec server if it has one.",
@@ -138,7 +139,7 @@ func addTools(s *toolServer) []string {
 		workflowservice.WorkflowService_GetSystemInfo_FullMethodName,
 		workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[checkConnectionInput, envelope[connectionCheck]] {
-		return checkConnection(sn.cfg, sn.clients, sn.payloads)
+		return checkConnection(sn.cfg, sn.clients, sn.payloads, sn.source)
 	})), addTool(s, &mcp.Tool{
 		Name:         "get_workflows",
 		Description:  fmt.Sprintf("Get the current state of up to %d workflow runs: for each item of workflows, the run its run_id names, or the workflow's latest run if run_id is omitted. For a closed run, also its result if it completed, or the failure its close event records; a timed-out run has no failure, only status TimedOut. result has an entry for each item of workflows, in the order given. An item that the Temporal server reports not found or invalid, such as an unknown workflow or a malformed run_id, gets an error in its entry and no run, while the other entries are unaffected. Any other error reading an item fails the whole call, and its message starts with the item's path, such as workflows[3].", maxListItems),
@@ -190,7 +191,7 @@ func addTools(s *toolServer) []string {
 		operatorservice.OperatorService_ListSearchAttributes_FullMethodName,
 		cloudservice.CloudService_GetNamespace_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[searchWorkflowsInput, envelope[workflowSearch]] {
-		return searchWorkflows(sn.cfg, sn.clients, &sn.names)
+		return searchWorkflows(sn.cfg, sn.clients, sn.names)
 	})), addTool(s, &mcp.Tool{
 		Name:        "count_workflows",
 		Description: "Count a target's workflow runs that match a Visibility query (every run without one), and with group_by, how many have each value of that search attribute. Counts are approximate.",
@@ -207,29 +208,31 @@ func addTools(s *toolServer) []string {
 		operatorservice.OperatorService_ListSearchAttributes_FullMethodName,
 		cloudservice.CloudService_GetNamespace_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[listSearchAttributesInput, envelope[searchAttributeList]] {
-		return listSearchAttributes(sn.cfg, sn.clients, &sn.names)
+		return listSearchAttributes(sn.cfg, sn.clients, sn.names)
 	})), addTool(s, &mcp.Tool{
 		Name:        "list_startable_workflows",
 		Description: "List the workflows you can start on a target with start_workflow: each one's type, the task queue its runs start on, and, if whoever runs this server gives them, a description and input_schema, a JSON Schema for each of the workflow's arguments in order. This server does not check start_workflow's input against input_schema.",
 		Annotations: readOnlyAnnotations,
-	}, nil, pinned(func(sn *snapshot) mcp.ToolHandlerFor[listStartableWorkflowsInput, envelope[startableWorkflowList]] {
-		return listStartableWorkflows(sn.cfg)
+	}, []string{
+		workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
+	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[listStartableWorkflowsInput, envelope[startableWorkflowList]] {
+		return listStartableWorkflows(sn.cfg, sn.clients, sn.source)
 	})), addTool(s, &mcp.Tool{
 		Name:        "start_workflow",
 		Description: "Start a run of workflow_type under workflow_id, with input, an array of JSON values, as the workflow's arguments in order. workflow_type must be one that list_startable_workflows lists for the target, and the run starts on the task queue listed with it; any other workflow type starts no run and returns error not_found. If a run of workflow_id is running, workflow_id_conflict_policy decides what happens: fail, the default, starts no run and returns error already_started, whose message gives the running run's run_id; use_existing starts no run and returns the running run, with started false. If workflow_id's latest run has closed, workflow_id_reuse_policy decides whether a new run may start: allow_duplicate, the default, always; allow_duplicate_failed_only, only if that run failed, timed out, was canceled or was terminated; reject_duplicate, never. When it may not, no run starts and the call returns error already_started with the closed run's run_id. The run makes no progress until a worker polls its task queue. If a call fails with error timeout, temporal_unavailable or server_shutting_down, the run may have started: check workflow_id with get_workflows before calling again.",
 		InputSchema: startWorkflowInputSchema(),
 	}, []string{
+		workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
 		workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[startWorkflowInput, envelope[startWorkflowResult]] {
-		return startWorkflow(sn.cfg, sn.clients, sn.payloads)
+		return startWorkflow(sn.cfg, sn.clients, sn.payloads, sn.source)
 	}))}
 }
 
 // A Server is an MCP server whose config Reload can replace while it serves.
 type Server struct {
 	*toolServer
-	tools  []string
-	logger *slog.Logger
+	tools []string
 }
 
 // NewServer returns the MCP server for the given configuration, making
@@ -243,7 +246,7 @@ type Server struct {
 // Once ctx is done, the server cancels each request in progress and each
 // request it gets, whatever its MCP protocol version, so tool calls end with
 // outcome cancelled.
-// It fails if cfg has an auth section without token_exchange but no authorization, if an
+// It fails if cfg, unless a token exchange config, has an auth section but no authorization, if an
 // authorization profile names a tool the server does not have or
 // list_startable_workflows, if a profile's ToolsDeny leaves it no tools, if a
 // profile has Workflows without start_workflow or start_workflow without
@@ -253,7 +256,7 @@ type Server struct {
 // profile's ToolsDeny.
 func NewServer(ctx, subscriptions context.Context, name, version string, cfg *config.Config, clients *temporal.Clients, payloads *payload.Renderer, records io.Writer, logger *slog.Logger) (*Server, error) {
 	ts, tools := newServer(ctx, subscriptions, name, version, cfg, clients, payloads, records, logger)
-	s := &Server{toolServer: ts, tools: tools, logger: logger}
+	s := &Server{toolServer: ts, tools: tools}
 	if err := s.resolveAuthorization(cfg); err != nil {
 		return nil, err
 	}
@@ -277,7 +280,7 @@ func (s *Server) Reload(cfg *config.Config, clients *temporal.Clients, payloads 
 
 // resolveAuthorization checks cfg's authorization and sets its profiles' Tools as NewServer describes.
 func (s *Server) resolveAuthorization(cfg *config.Config) error {
-	if cfg.Auth != nil && cfg.TokenExchange() == nil && cfg.Authorization == nil {
+	if cfg.Auth != nil && cfg.TokenExchange == nil && cfg.Authorization == nil {
 		return errors.New("authorization: required with an auth section")
 	}
 	return resolveProfileTools(cfg, s.tools, s.access, s.logger)
@@ -305,7 +308,7 @@ func NewMux(s *mcp.Server, cfg *config.Config, logger *slog.Logger) http.Handler
 			}
 			metadata.ServeHTTP(w, r)
 		})
-		handler = identity.RequireToken(cfg.Auth, logger, handler)
+		handler = identity.RequireToken(cfg.Auth, cfg.TokenExchange != nil, logger, handler)
 	}
 	mux.Handle("/mcp", handler)
 	return mux
@@ -318,13 +321,14 @@ func newHandler(s *mcp.Server, cfg *config.Config) http.Handler {
 
 // newServer returns the MCP server, which cancels its requests once ctx is done, and the names of its tools.
 func newServer(ctx, subscriptions context.Context, name, version string, cfg *config.Config, clients *temporal.Clients, payloads *payload.Renderer, records io.Writer, logger *slog.Logger) (*toolServer, []string) {
-	s := &toolServer{Server: mcp.NewServer(&mcp.Implementation{Name: name, Version: version}, nil), access: map[string]string{}, inputs: map[string]*jsonschema.Schema{}, current: newSnapshot(cfg, clients, payloads)}
+	s := &toolServer{Server: mcp.NewServer(&mcp.Implementation{Name: name, Version: version}, nil), access: map[string]string{}, inputs: map[string]*jsonschema.Schema{}, current: newSnapshot(cfg, clients, payloads), logger: logger}
 	s.AddReceivingMiddleware(recoverPanics(logger), cancelWith(ctx, subscriptions), pin(s), audit(records, logger, s.access), normalizeToolCalls(s.inputs), authorize(s.access))
 	return s, addTools(s)
 }
 
 type targetList struct {
 	Targets []targetInfo `json:"targets"`
+	Error   *toolError   `json:"error" jsonschema:"with complete false, why this server could not find all the targets you can use"`
 }
 
 type targetInfo struct {
@@ -335,18 +339,19 @@ type targetInfo struct {
 	PayloadHandling string   `json:"payload_handling" jsonschema:"how tool responses show this target's payloads, such as workflow inputs and results: omit leaves their contents out; passthrough shows them as Temporal stores them, which may be encrypted or compressed; decode shows them as the target's codec server decodes them. Whoever runs this server sets it for each target"`
 }
 
-func listAvailableTargets(cfg *config.Config) mcp.ToolHandlerFor[struct{}, envelope[targetList]] {
+func listAvailableTargets(sn *snapshot, logger *slog.Logger) mcp.ToolHandlerFor[struct{}, envelope[targetList]] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, envelope[targetList], error) {
-		targets := targetList{Targets: []targetInfo{}}
-		for _, t := range cfg.Targets {
-			if !slices.Contains(toolTargets(ctx), t.Name) {
-				continue
-			}
+		targets, listErr, err := sn.source.list(ctx, sn, logger)
+		if err != nil {
+			return nil, envelope[targetList]{}, err
+		}
+		list := targetList{Targets: []targetInfo{}, Error: listErr}
+		for _, t := range targets {
 			aliases := t.Aliases
 			if aliases == nil {
 				aliases = []string{}
 			}
-			targets.Targets = append(targets.Targets, targetInfo{
+			list.Targets = append(list.Targets, targetInfo{
 				Name:            t.Name,
 				Aliases:         aliases,
 				Namespace:       t.Namespace,
@@ -354,6 +359,6 @@ func listAvailableTargets(cfg *config.Config) mcp.ToolHandlerFor[struct{}, envel
 				PayloadHandling: cmp.Or(t.PayloadHandling, config.PayloadOmit),
 			})
 		}
-		return nil, envelope[targetList]{Result: targets, Complete: true}, nil
+		return nil, envelope[targetList]{Result: list, Complete: list.Error == nil}, nil
 	}
 }

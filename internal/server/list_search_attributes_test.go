@@ -33,6 +33,8 @@ type fakeCloudService struct {
 	calls   []string
 	callIDs []string
 	err     error
+	// namespaces are those GetNamespaces lists, two to a page.
+	namespaces []*namespacepb.Namespace
 }
 
 func (f *fakeCloudService) GetNamespace(ctx context.Context, req *cloudservice.GetNamespaceRequest) (*cloudservice.GetNamespaceResponse, error) {

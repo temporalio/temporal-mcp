@@ -18,10 +18,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/net/http/httpguts"
@@ -30,8 +32,24 @@ import (
 // DefaultShutdownTimeout is the ShutdownTimeout of a config that does not set one.
 const DefaultShutdownTimeout = 8 * time.Second
 
-// Config is the server configuration.
+// Config is the server configuration. Parse reads it from a config file with targets or, if the file has a
+// top-level token_exchange section, from a token exchange config file.
 type Config struct {
+	Settings `yaml:",inline"`
+	Targets  []Target `yaml:"targets"`
+	// Auth, when set, requires every MCP request to carry a valid access token.
+	Auth *Auth `yaml:"auth"`
+	// Authorization decides which tools each caller may use on which targets. A config file with targets must
+	// have it with Auth and must not have it without.
+	Authorization *Authorization `yaml:"authorization"`
+	// TokenExchange is the token_exchange section of a token exchange config file, whose Auth checks the section's
+	// access tokens and whose Targets are its namespaces entries, each with the entry's address if it has one. A tool
+	// call may name any Temporal Cloud namespace, and Temporal Cloud decides whether the caller may use it.
+	TokenExchange *TokenExchange `yaml:"-"`
+}
+
+// Settings are the settings that config files of both kinds have.
+type Settings struct {
 	// Listen is the host:port the HTTP server binds to. Without Auth, the host must be a loopback IP.
 	Listen string `yaml:"listen"`
 	// ListenTLS, when set, makes the server serve HTTPS on Listen rather than plain HTTP.
@@ -39,14 +57,8 @@ type Config struct {
 	// ShutdownTimeout is how long the server waits for the tool calls in progress
 	// after SIGINT, SIGTERM or stdin closing before it cancels them. Zero means DefaultShutdownTimeout.
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
-	Targets         []Target      `yaml:"targets"`
-	// Codecs are the codec servers that targets name in their codec field, by name.
+	// Codecs are the codec servers that targets and namespaces name in their codec field, by name.
 	Codecs map[string]Codec `yaml:"codecs"`
-	// Auth, when set, requires every MCP request to carry a valid access token.
-	Auth *Auth `yaml:"auth"`
-	// Authorization decides which tools each caller may use on which targets. It is required with Auth unless Auth has
-	// TokenExchange, and not allowed otherwise.
-	Authorization *Authorization `yaml:"authorization"`
 	// AllowWrites, when true, lets the server offer and run the tools that write, such as start_workflow. With
 	// Authorization, only the profiles with their own AllowWrites give them.
 	AllowWrites bool `yaml:"allow_writes"`
@@ -123,8 +135,7 @@ type Rule struct {
 type Auth struct {
 	// Resource is the URL at which clients reach this server's MCP endpoint.
 	Resource string `yaml:"resource"`
-	// Issuer is the exact iss claim of the identity provider's tokens. With TokenExchange, the config must not set it,
-	// and Parse sets it to Temporal Cloud's issuer.
+	// Issuer is the exact iss claim of the identity provider's tokens.
 	Issuer string `yaml:"issuer"`
 	// Audience must identify this server's API, never the client app, whose ID tokens carry the client's aud.
 	Audience string `yaml:"audience"`
@@ -134,21 +145,53 @@ type Auth struct {
 	ScopesSupported []string `yaml:"scopes_supported"`
 	// AuthorizationServer is the authorization server advertised to clients; Issuer if empty.
 	AuthorizationServer string `yaml:"authorization_server"`
-	// TokenExchange, when set, makes the server exchange each caller's access token at Issuer for a Temporal token,
-	// which it connects to every target with, so that Temporal checks the caller's own permissions.
-	TokenExchange *TokenExchange `yaml:"token_exchange"`
 }
 
 const temporalCloudIssuer = "https://login.tmprl.cloud/"
 
-// TokenExchange is how the server exchanges a caller's access token for a Temporal token (RFC 8693),
-// authenticating to the identity provider with a private key JWT (RFC 7523).
+// NamespaceID matches a Temporal Cloud namespace ID: the namespace's name, a dot and its account ID.
+var NamespaceID = regexp.MustCompile(`^[a-z][a-z0-9-]*[a-z0-9]\.[a-z0-9]+$`)
+
+// foldASCII returns s with each rune that equals an ASCII letter ignoring case, as strings.EqualFold compares them,
+// replaced by that letter in lower case, so that NamespaceID matches it if some name equal to s ignoring case has the
+// form of a namespace ID.
+func foldASCII(s string) string {
+	return strings.Map(func(r rune) rune {
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f <= unicode.MaxASCII {
+				return unicode.ToLower(f)
+			}
+		}
+		return r
+	}, s)
+}
+
+// NamespaceSettings are the settings of a namespace in a token exchange config.
+type NamespaceSettings struct {
+	TargetSettings `yaml:",inline"`
+	// Address, when set, is the host:port that the server connects to the namespace at, such as a private endpoint,
+	// instead of the namespace's own endpoint, whose host the server still asks for in the TLS handshake.
+	Address string `yaml:"address"`
+}
+
+// tokenExchangeFile is the contents of a token exchange config file.
+type tokenExchangeFile struct {
+	Settings      `yaml:",inline"`
+	TokenExchange TokenExchange `yaml:"token_exchange"`
+	// Namespaces are the settings of the namespaces with the given IDs, which never show or hide a namespace.
+	Namespaces map[string]NamespaceSettings `yaml:"namespaces"`
+}
+
+// TokenExchange makes the server accept access tokens from Temporal Cloud's issuer, which Resource, Audience
+// and RequiredScopes check as Auth's do, and exchange each one for a Temporal token (RFC 8693), authenticating
+// to the issuer as ClientID with a private key JWT (RFC 7523).
 type TokenExchange struct {
-	ClientID string `yaml:"client_id"`
+	Resource       string   `yaml:"resource"`
+	Audience       string   `yaml:"audience"`
+	RequiredScopes []string `yaml:"required_scopes"`
+	ClientID       string   `yaml:"client_id"`
 	// PrivateKey says where to read the PEM RSA private key that the server signs its client assertions with.
 	PrivateKey Secret `yaml:"private_key"`
-	// Audience is the audience of the Temporal token the server requests.
-	Audience string `yaml:"audience"`
 }
 
 // LoadKey reads the private key and parses it as a PEM RSA private key, in PKCS #1 or PKCS #8 form.
@@ -170,32 +213,29 @@ func (e *TokenExchange) LoadKey() (*rsa.PrivateKey, error) {
 	return nil, errors.New("not a PEM RSA private key")
 }
 
-// TokenExchange returns the TokenExchange of c's Auth, or nil if it has none.
-func (c *Config) TokenExchange() *TokenExchange {
-	if c.Auth == nil {
-		return nil
-	}
-	return c.Auth.TokenExchange
-}
-
 // Target is a named Temporal namespace at an address that the server connects to.
 type Target struct {
-	Name        string   `yaml:"name"`
-	Aliases     []string `yaml:"aliases"`
-	Description string   `yaml:"description"`
-	Address     string   `yaml:"address"`
+	Name           string `yaml:"name"`
+	Description    string `yaml:"description"`
+	Address        string `yaml:"address"`
+	TargetSettings `yaml:",inline"`
 	// TLSServerName, when set, replaces Address's host as the name the server
 	// asks for in the TLS handshake and checks the target's certificate against,
 	// for an Address whose host the certificate does not name, such as a private
-	// endpoint. It requires APIKey, TLS or the Auth's TokenExchange.
+	// endpoint. A config file's target must have APIKey or TLS with it.
 	TLSServerName string `yaml:"tls_server_name"`
 	Namespace     string `yaml:"namespace"`
 	// APIKey says where to read the target's API key.
 	APIKey *Secret `yaml:"api_key"`
 	// TLS is the client certificate the server presents to the target instead of
-	// an API key. With either, or with the Auth's TokenExchange, the server connects
+	// an API key. With either, or with a token exchange config, the server connects
 	// over TLS; otherwise it connects in plaintext with no credentials.
 	TLS *Certificate `yaml:"tls"`
+}
+
+// TargetSettings are the settings of a target that a token exchange config's namespaces also have.
+type TargetSettings struct {
+	Aliases []string `yaml:"aliases"`
 	// PayloadHandling says how tool responses show the target's payloads:
 	// PayloadOmit, PayloadPassthrough or PayloadDecode. Empty means PayloadOmit.
 	PayloadHandling string `yaml:"payload_handling"`
@@ -342,9 +382,9 @@ func (c *Config) CheckSecrets() error {
 			}
 		}
 	}
-	if e := c.TokenExchange(); e != nil {
-		if _, err := e.LoadKey(); err != nil {
-			errs = append(errs, fmt.Errorf("auth: token_exchange: private_key: %w", err))
+	if c.TokenExchange != nil {
+		if _, err := c.TokenExchange.LoadKey(); err != nil {
+			errs = append(errs, fmt.Errorf("token_exchange: private_key: %w", err))
 		}
 	}
 	return errors.Join(errs...)
@@ -354,6 +394,9 @@ func (c *Config) CheckSecrets() error {
 // config file, for serving MCP over HTTP, with its relative file paths resolved
 // against dir.
 func Parse(data []byte, dir string) (*Config, error) {
+	if hasTokenExchange(data) {
+		return parseTokenExchange(data, dir)
+	}
 	return decode(data, dir, func(c *Config, _ *keyNodes) error { return errors.Join(c.validateHTTP(), nonStringRuleValues(data)) })
 }
 
@@ -361,7 +404,18 @@ func Parse(data []byte, dir string) (*Config, error) {
 // YAML config file, for serving MCP over stdin and stdout, which must not have
 // the sections that configure HTTP, with its relative file paths resolved against dir.
 func ParseStdio(data []byte, dir string) (*Config, error) {
+	if hasTokenExchange(data) {
+		return nil, errors.New("token_exchange: not allowed with --stdio, which serves MCP over stdin and stdout rather than HTTP; run without --stdio")
+	}
 	return decode(data, dir, func(_ *Config, k *keyNodes) error { return httpOnlyKeys(k) })
+}
+
+// hasTokenExchange reports whether data, the contents of a config file, has a top-level token_exchange key.
+func hasTokenExchange(data []byte) bool {
+	var doc struct {
+		TokenExchange yaml.Node `yaml:"token_exchange"`
+	}
+	return yaml.Unmarshal(data, &doc) == nil && doc.TokenExchange.Kind != 0
 }
 
 // keyNodes holds the YAML nodes of the keys whose presence matters, even with
@@ -369,16 +423,21 @@ func ParseStdio(data []byte, dir string) (*Config, error) {
 // authorization node. It also holds each workflow's input_schema, which decode
 // decodes again to keep timestamps as written. A missing key's node has Kind 0.
 type keyNodes struct {
-	Listen        yaml.Node `yaml:"listen"`
-	ListenTLS     yaml.Node `yaml:"listen_tls"`
-	Auth          yaml.Node `yaml:"auth"`
-	Authorization yaml.Node `yaml:"authorization"`
-	Targets       []struct {
+	settingsKeyNodes `yaml:",inline"`
+	Auth             yaml.Node `yaml:"auth"`
+	Authorization    yaml.Node `yaml:"authorization"`
+	Targets          []struct {
 		APIKey    yaml.Node          `yaml:"api_key"`
 		TLS       yaml.Node          `yaml:"tls"`
 		Workflows []workflowKeyNodes `yaml:"workflows"`
 	} `yaml:"targets"`
-	Codecs map[string]struct {
+}
+
+// settingsKeyNodes holds the nodes of the keys of Settings whose presence matters.
+type settingsKeyNodes struct {
+	Listen    yaml.Node `yaml:"listen"`
+	ListenTLS yaml.Node `yaml:"listen_tls"`
+	Codecs    map[string]struct {
 		AuthorizationHeader yaml.Node `yaml:"authorization_header"`
 		PassthroughHeaders  yaml.Node `yaml:"passthrough_headers"`
 	} `yaml:"codecs"`
@@ -404,17 +463,10 @@ func decode(data []byte, dir string, validate func(*Config, *keyNodes) error) (*
 		return nil, err
 	}
 	cfg.resolvePaths(dir)
-	emptyIfPresent(&cfg.ListenTLS, keys.ListenTLS)
-	emptyIfPresent(&cfg.Auth, keys.Auth)
-	var auth struct {
-		TokenExchange yaml.Node `yaml:"token_exchange"`
-	}
-	if err := keys.Auth.Decode(&auth); err != nil {
+	if err := cfg.emptyPresentSections(&keys.settingsKeyNodes); err != nil {
 		return nil, err
 	}
-	if cfg.Auth != nil {
-		emptyIfPresent(&cfg.Auth.TokenExchange, auth.TokenExchange)
-	}
+	emptyIfPresent(&cfg.Auth, keys.Auth)
 	emptyIfPresent(&cfg.Authorization, keys.Authorization)
 	var authorization struct {
 		Profiles map[string]struct {
@@ -434,82 +486,153 @@ func decode(data []byte, dir string, validate func(*Config, *keyNodes) error) (*
 	for i, t := range keys.Targets {
 		emptyIfPresent(&cfg.Targets[i].APIKey, t.APIKey)
 		emptyIfPresent(&cfg.Targets[i].TLS, t.TLS)
-		for k, w := range t.Workflows {
-			if w.File.Kind != 0 {
-				label := fmt.Sprintf("targets[%d]: workflows[%d]: file", i, k)
-				if w.Type.Kind != 0 || w.TaskQueue.Kind != 0 || w.Description.Kind != 0 || w.InputSchema.Kind != 0 {
-					return nil, fmt.Errorf("%s: not allowed with other fields, which go in the file", label)
-				}
-				if cfg.Targets[i].Workflows[k].File == "" {
-					return nil, fmt.Errorf("%s is empty", label)
-				}
-				var err error
-				if w, err = cfg.Targets[i].Workflows[k].readFile(); err != nil {
-					return nil, fmt.Errorf("%s: %w", label, err)
-				}
-			}
-			timestampsAsWritten(&w.InputSchema)
-			if err := w.InputSchema.Decode(&cfg.Targets[i].Workflows[k].InputSchema); err != nil {
-				return nil, err
-			}
+		if err := decodeWorkflows(fmt.Sprintf("targets[%d]", i), dir, cfg.Targets[i].Workflows, t.Workflows); err != nil {
+			return nil, err
 		}
 	}
-	for name, c := range keys.Codecs {
-		codec := cfg.Codecs[name]
+	if err := errors.Join(validate(&cfg, &keys), cfg.Settings.validate(), cfg.validateTargets()); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// parseTokenExchange returns the validated configuration in data, the contents of a token exchange config file, with
+// its relative file paths resolved against dir.
+func parseTokenExchange(data []byte, dir string) (*Config, error) {
+	var f tokenExchangeFile
+	var keys struct {
+		settingsKeyNodes `yaml:",inline"`
+		Namespaces       map[string]struct {
+			Workflows []workflowKeyNodes `yaml:"workflows"`
+		} `yaml:"namespaces"`
+	}
+	if err := decodeYAML("config", data, &f, &keys); err != nil {
+		return nil, err
+	}
+	e := &f.TokenExchange
+	f.resolvePaths(dir)
+	resolve(dir, &e.PrivateKey.File)
+	if err := f.emptyPresentSections(&keys.settingsKeyNodes); err != nil {
+		return nil, err
+	}
+	cfg := &Config{Settings: f.Settings, Auth: &Auth{Resource: e.Resource, Issuer: temporalCloudIssuer, Audience: e.Audience, RequiredScopes: e.RequiredScopes}, TokenExchange: e}
+	errs := append(f.validateHTTP(true), cfg.Auth.validate("token_exchange")...)
+	if strings.TrimSpace(e.ClientID) == "" {
+		errs = append(errs, errors.New("token_exchange: client_id is required"))
+	}
+	if err := validateSecret("token_exchange: private_key", &e.PrivateKey); err != nil {
+		errs = append(errs, err)
+	}
+	var entries []aliased
+	for _, id := range slices.Sorted(maps.Keys(f.Namespaces)) {
+		n, label := f.Namespaces[id], fmt.Sprintf("namespaces: %q", id)
+		if err := decodeWorkflows(label, dir, n.Workflows, keys.Namespaces[id].Workflows); err != nil {
+			return nil, err
+		}
+		cfg.Targets = append(cfg.Targets, Target{Name: id, Address: n.Address, Namespace: id, TargetSettings: n.TargetSettings})
+		if !NamespaceID.MatchString(id) {
+			errs = append(errs, fmt.Errorf("%s: not a namespace ID, which is the namespace's name, a dot and its account ID, such as payments-prod.a1b2c", label))
+		}
+		for _, alias := range n.Aliases {
+			if NamespaceID.MatchString(foldASCII(alias)) {
+				errs = append(errs, fmt.Errorf("%s: alias %q has the form of a namespace ID when case is ignored, so tool calls could confuse it with the namespace that has that ID", label, alias))
+			}
+		}
+		if n.Address != "" {
+			if err := validateAddress(n.Address); err != nil {
+				errs = append(errs, fmt.Errorf("%s: address: %w", label, err))
+			}
+		}
+		errs = append(errs, n.validate(label, f.Codecs)...)
+		// name is empty, since an alias equal ignoring case to a name with the form of a namespace ID is already an error.
+		entries = append(entries, aliased{label, "this namespace", "", n.Aliases})
+	}
+	if err := errors.Join(append(append(errs, aliasConflicts(entries)...), f.Settings.validate())...); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// emptyPresentSections sets the sections of s whose keys k has with no value to empty ones.
+func (s *Settings) emptyPresentSections(k *settingsKeyNodes) error {
+	emptyIfPresent(&s.ListenTLS, k.ListenTLS)
+	for name, c := range k.Codecs {
+		codec := s.Codecs[name]
 		emptyIfPresent(&codec.AuthorizationHeader, c.AuthorizationHeader)
 		emptyListIfPresent(&codec.PassthroughHeaders, c.PassthroughHeaders)
 		var headers []struct {
 			SendAs yaml.Node `yaml:"send_as"`
 		}
 		if err := c.PassthroughHeaders.Decode(&headers); err != nil {
-			return nil, err
+			return err
 		}
 		for i, h := range headers {
 			emptyIfPresent(&codec.PassthroughHeaders[i].SendAs, h.SendAs)
 		}
-		cfg.Codecs[name] = codec
+		s.Codecs[name] = codec
 	}
-	var shutdownErr error
-	if cfg.ShutdownTimeout < 0 {
-		shutdownErr = fmt.Errorf("shutdown_timeout: %s is negative", cfg.ShutdownTimeout)
-	}
-	if err := errors.Join(validate(&cfg, &keys), shutdownErr, cfg.validateTargets()); err != nil {
-		return nil, err
-	}
-	return &cfg, nil
+	return nil
 }
 
-// resolvePaths joins dir to each relative file path in c.
-func (c *Config) resolvePaths(dir string) {
-	resolve := func(paths ...*string) {
-		for _, p := range paths {
-			if *p != "" && !filepath.IsAbs(*p) {
-				*p = filepath.Join(dir, *p)
+// decodeWorkflows reads each workflow's file, if it has one, with its relative path resolved against dir, and decodes
+// each input_schema again from keys, the workflows' key nodes, to keep its timestamps as written. label names the
+// workflows' target or namespace in errors.
+func decodeWorkflows(label, dir string, workflows []Workflow, keys []workflowKeyNodes) error {
+	for k, w := range keys {
+		resolve(dir, &workflows[k].File)
+		if w.File.Kind != 0 {
+			label := fmt.Sprintf("%s: workflows[%d]: file", label, k)
+			if w.Type.Kind != 0 || w.TaskQueue.Kind != 0 || w.Description.Kind != 0 || w.InputSchema.Kind != 0 {
+				return fmt.Errorf("%s: not allowed with other fields, which go in the file", label)
+			}
+			if workflows[k].File == "" {
+				return fmt.Errorf("%s is empty", label)
+			}
+			var err error
+			if w, err = workflows[k].readFile(); err != nil {
+				return fmt.Errorf("%s: %w", label, err)
 			}
 		}
+		timestampsAsWritten(&w.InputSchema)
+		if err := w.InputSchema.Decode(&workflows[k].InputSchema); err != nil {
+			return err
+		}
 	}
-	resolve(&c.AuditLogFile, &c.ErrorLogFile)
-	if c.ListenTLS != nil {
-		resolve(&c.ListenTLS.CertFile, &c.ListenTLS.KeyFile)
+	return nil
+}
+
+// resolve joins dir to each of paths that is relative.
+func resolve(dir string, paths ...*string) {
+	for _, p := range paths {
+		if *p != "" && !filepath.IsAbs(*p) {
+			*p = filepath.Join(dir, *p)
+		}
 	}
-	if e := c.TokenExchange(); e != nil {
-		resolve(&e.PrivateKey.File)
-	}
+}
+
+// resolvePaths joins dir to each relative file path in c but its workflows', which decodeWorkflows resolves.
+func (c *Config) resolvePaths(dir string) {
+	c.Settings.resolvePaths(dir)
 	for i := range c.Targets {
 		t := &c.Targets[i]
 		if t.APIKey != nil {
-			resolve(&t.APIKey.File)
+			resolve(dir, &t.APIKey.File)
 		}
 		if t.TLS != nil {
-			resolve(&t.TLS.CertFile, &t.TLS.KeyFile)
-		}
-		for k := range t.Workflows {
-			resolve(&t.Workflows[k].File)
+			resolve(dir, &t.TLS.CertFile, &t.TLS.KeyFile)
 		}
 	}
-	for _, codec := range c.Codecs {
+}
+
+// resolvePaths joins dir to each relative file path in s.
+func (s *Settings) resolvePaths(dir string) {
+	resolve(dir, &s.AuditLogFile, &s.ErrorLogFile)
+	if s.ListenTLS != nil {
+		resolve(dir, &s.ListenTLS.CertFile, &s.ListenTLS.KeyFile)
+	}
+	for _, codec := range s.Codecs {
 		if codec.AuthorizationHeader != nil {
-			resolve(&codec.AuthorizationHeader.File)
+			resolve(dir, &codec.AuthorizationHeader.File)
 		}
 	}
 }
@@ -602,20 +725,12 @@ func httpOnlyKeys(k *keyNodes) error {
 
 // validateHTTP validates the sections that configure HTTP.
 func (c *Config) validateHTTP() error {
-	var errs []error
-	if err := validateListen(c.Listen, c.Auth != nil); err != nil {
-		errs = append(errs, err)
-	}
-	if err := validateCertificate("listen_tls", c.ListenTLS); err != nil {
-		errs = append(errs, err)
-	}
+	errs := c.Settings.validateHTTP(c.Auth != nil)
 	if c.Auth != nil {
-		errs = append(errs, c.Auth.validate()...)
+		errs = append(errs, c.Auth.validate("auth")...)
 	}
 	switch {
-	case c.TokenExchange() != nil && c.Authorization != nil:
-		errs = append(errs, errors.New("authorization: not allowed with auth: token_exchange, since Temporal checks each caller's own permissions"))
-	case c.Auth != nil && c.TokenExchange() == nil && c.Authorization == nil:
+	case c.Auth != nil && c.Authorization == nil:
 		errs = append(errs, errors.New("authorization: required with an auth section"))
 	case c.Auth == nil && c.Authorization != nil:
 		errs = append(errs, errors.New("authorization: not allowed without an auth section, whose access tokens carry the claims that rules match"))
@@ -625,21 +740,48 @@ func (c *Config) validateHTTP() error {
 	return errors.Join(errs...)
 }
 
-// validateTargets validates the targets and the codecs they use.
+// validateHTTP validates the settings that configure HTTP, for a config that authenticates callers or not.
+func (s *Settings) validateHTTP(authenticated bool) []error {
+	var errs []error
+	if err := validateListen(s.Listen, authenticated); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateCertificate("listen_tls", s.ListenTLS); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
+}
+
+// validate validates the settings other than those that configure HTTP.
+func (s *Settings) validate() error {
+	var errs []error
+	if s.ShutdownTimeout < 0 {
+		errs = append(errs, fmt.Errorf("shutdown_timeout: %s is negative", s.ShutdownTimeout))
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Codecs)) {
+		codec, label := s.Codecs[name], fmt.Sprintf("codecs: %q", name)
+		if err := validateURL(label+": endpoint", codec.Endpoint, true, codec.AllowPlainHTTP); err != nil {
+			errs = append(errs, err)
+		}
+		if err := validateSecret(label+": authorization_header", codec.AuthorizationHeader); err != nil {
+			errs = append(errs, err)
+		}
+		errs = append(errs, codec.validatePassthroughHeaders(label+": passthrough_headers")...)
+	}
+	return errors.Join(errs...)
+}
+
+// validateTargets validates the targets.
 func (c *Config) validateTargets() error {
 	var errs []error
 	if len(c.Targets) == 0 {
 		errs = append(errs, errors.New("targets: at least one target is required"))
 	}
 	names := map[string]int{}
-	type seenAlias struct {
-		alias  string
-		target int
-	}
-	var aliases []seenAlias
-	exchange := c.TokenExchange() != nil
+	entries := make([]aliased, len(c.Targets))
 	for i, t := range c.Targets {
 		label := fmt.Sprintf("targets[%d]", i)
+		entries[i] = aliased{label, "this target", t.Name, t.Aliases}
 		for _, f := range []struct{ name, value string }{{"name", t.Name}, {"description", t.Description}, {"address", t.Address}, {"namespace", t.Namespace}} {
 			if strings.TrimSpace(f.value) == "" {
 				errs = append(errs, fmt.Errorf("%s: %s is required", label, f.name))
@@ -657,25 +799,6 @@ func (c *Config) validateTargets() error {
 				names[t.Name] = i
 			}
 		}
-		for k, alias := range t.Aliases {
-			if strings.TrimSpace(alias) == "" {
-				errs = append(errs, fmt.Errorf("%s: aliases[%d] is empty", label, k))
-				continue
-			}
-			for j, u := range c.Targets {
-				if strings.EqualFold(alias, u.Name) {
-					errs = append(errs, fmt.Errorf("%s: alias %q conflicts with name %q of %s; aliases are case-insensitive", label, alias, u.Name, targetRef(i, j)))
-					break
-				}
-			}
-			for _, s := range aliases {
-				if strings.EqualFold(alias, s.alias) {
-					errs = append(errs, fmt.Errorf("%s: alias %q conflicts with alias %q of %s; aliases are case-insensitive", label, alias, s.alias, targetRef(i, s.target)))
-					break
-				}
-			}
-			aliases = append(aliases, seenAlias{alias, i})
-		}
 		if err := validateSecret(label+": api_key", t.APIKey); err != nil {
 			errs = append(errs, err)
 		}
@@ -685,10 +808,7 @@ func (c *Config) validateTargets() error {
 		if t.APIKey != nil && t.TLS != nil {
 			errs = append(errs, fmt.Errorf("%s: at most one of api_key or tls is allowed", label))
 		}
-		if exchange && (t.APIKey != nil || t.TLS != nil) {
-			errs = append(errs, fmt.Errorf("%s: api_key and tls are not allowed with auth: token_exchange, which connects to every target with the caller's own Temporal token", label))
-		}
-		if t.TLSServerName != "" && t.APIKey == nil && t.TLS == nil && !exchange {
+		if t.TLSServerName != "" && t.APIKey == nil && t.TLS == nil {
 			errs = append(errs, fmt.Errorf("%s: tls_server_name: not allowed without api_key or tls, since with neither the server connects in plaintext", label))
 		}
 		if strings.TrimSpace(t.TLSServerName) != t.TLSServerName {
@@ -697,51 +817,97 @@ func (c *Config) validateTargets() error {
 		if _, _, err := net.SplitHostPort(t.TLSServerName); err == nil {
 			errs = append(errs, fmt.Errorf("%s: tls_server_name: %q must be a host name without a port", label, t.TLSServerName))
 		}
-		switch t.PayloadHandling {
-		case "", PayloadOmit, PayloadPassthrough, PayloadDecode:
-		default:
-			errs = append(errs, fmt.Errorf("%s: payload_handling: %q is not one of %s, %s or %s", label, t.PayloadHandling, PayloadOmit, PayloadPassthrough, PayloadDecode))
+		errs = append(errs, t.TargetSettings.validate(label, c.Codecs)...)
+	}
+	return errors.Join(append(errs, aliasConflicts(entries)...)...)
+}
+
+// validate validates the settings of the target or namespace that label names, whose codec must be one of codecs.
+func (s *TargetSettings) validate(label string, codecs map[string]Codec) []error {
+	var errs []error
+	for k, alias := range s.Aliases {
+		if strings.TrimSpace(alias) == "" {
+			errs = append(errs, fmt.Errorf("%s: aliases[%d] is empty", label, k))
 		}
-		if _, ok := c.Codecs[t.Codec]; t.Codec != "" && !ok {
-			errs = append(errs, fmt.Errorf("%s: codec %q is not one of codecs", label, t.Codec))
+	}
+	switch s.PayloadHandling {
+	case "", PayloadOmit, PayloadPassthrough, PayloadDecode:
+	default:
+		errs = append(errs, fmt.Errorf("%s: payload_handling: %q is not one of %s, %s or %s", label, s.PayloadHandling, PayloadOmit, PayloadPassthrough, PayloadDecode))
+	}
+	if _, ok := codecs[s.Codec]; s.Codec != "" && !ok {
+		errs = append(errs, fmt.Errorf("%s: codec %q is not one of codecs", label, s.Codec))
+	}
+	if s.PayloadHandling == PayloadDecode && s.Codec == "" {
+		errs = append(errs, fmt.Errorf("%s: codec is required with payload_handling %s", label, PayloadDecode))
+	}
+	types := map[string]int{}
+	for k, w := range s.Workflows {
+		label := fmt.Sprintf("%s: workflows[%d]", label, k)
+		if w.File != "" {
+			label += ": file: " + w.File
 		}
-		if t.PayloadHandling == PayloadDecode && t.Codec == "" {
-			errs = append(errs, fmt.Errorf("%s: codec is required with payload_handling %s", label, PayloadDecode))
+		if strings.TrimSpace(w.Type) == "" {
+			errs = append(errs, fmt.Errorf("%s: type is required", label))
+		} else if j, ok := types[w.Type]; ok {
+			errs = append(errs, fmt.Errorf("%s: type %q conflicts with the type of workflows[%d]", label, w.Type, j))
+		} else {
+			types[w.Type] = k
 		}
-		types := map[string]int{}
-		for k, w := range t.Workflows {
-			label := fmt.Sprintf("%s: workflows[%d]", label, k)
-			if w.File != "" {
-				label += ": file: " + w.File
+		if strings.TrimSpace(w.TaskQueue) == "" {
+			errs = append(errs, fmt.Errorf("%s: task_queue is required", label))
+		}
+		for n, schema := range w.InputSchema {
+			if _, err := json.Marshal(schema); err != nil {
+				errs = append(errs, fmt.Errorf("%s: input_schema[%d] cannot be written as JSON; its map keys must be strings or integers, and its numbers finite: %w", label, n, err))
 			}
-			if strings.TrimSpace(w.Type) == "" {
-				errs = append(errs, fmt.Errorf("%s: type is required", label))
-			} else if j, ok := types[w.Type]; ok {
-				errs = append(errs, fmt.Errorf("%s: type %q conflicts with the type of workflows[%d]", label, w.Type, j))
-			} else {
-				types[w.Type] = k
+		}
+	}
+	return errs
+}
+
+// aliased is a target or namespace with aliases: label names it in errors, self when the conflict is with itself, and
+// name is the name no alias may equal, or empty if another check covers that.
+type aliased struct {
+	label, self, name string
+	aliases           []string
+}
+
+// aliasConflicts reports each alias that equals, ignoring case, the name of any entry or an alias before it.
+func aliasConflicts(entries []aliased) []error {
+	var errs []error
+	ref := func(from, to int) string {
+		if from == to {
+			return entries[from].self
+		}
+		return entries[to].label
+	}
+	type seenAlias struct {
+		alias string
+		entry int
+	}
+	var seen []seenAlias
+	for i, e := range entries {
+		for _, alias := range e.aliases {
+			if strings.TrimSpace(alias) == "" {
+				continue
 			}
-			if strings.TrimSpace(w.TaskQueue) == "" {
-				errs = append(errs, fmt.Errorf("%s: task_queue is required", label))
-			}
-			for n, schema := range w.InputSchema {
-				if _, err := json.Marshal(schema); err != nil {
-					errs = append(errs, fmt.Errorf("%s: input_schema[%d] cannot be written as JSON; its map keys must be strings or integers, and its numbers finite: %w", label, n, err))
+			for j, u := range entries {
+				if strings.EqualFold(alias, u.name) {
+					errs = append(errs, fmt.Errorf("%s: alias %q conflicts with name %q of %s; aliases are case-insensitive", e.label, alias, u.name, ref(i, j)))
+					break
 				}
 			}
+			for _, s := range seen {
+				if strings.EqualFold(alias, s.alias) {
+					errs = append(errs, fmt.Errorf("%s: alias %q conflicts with alias %q of %s; aliases are case-insensitive", e.label, alias, s.alias, ref(i, s.entry)))
+					break
+				}
+			}
+			seen = append(seen, seenAlias{alias, i})
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(c.Codecs)) {
-		codec, label := c.Codecs[name], fmt.Sprintf("codecs: %q", name)
-		if err := validateURL(label+": endpoint", codec.Endpoint, true, codec.AllowPlainHTTP); err != nil {
-			errs = append(errs, err)
-		}
-		if err := validateSecret(label+": authorization_header", codec.AuthorizationHeader); err != nil {
-			errs = append(errs, err)
-		}
-		errs = append(errs, codec.validatePassthroughHeaders(label+": passthrough_headers")...)
-	}
-	return errors.Join(errs...)
+	return errs
 }
 
 // reservedHeaders are the headers that the server or HTTP sets on a codec request
@@ -881,13 +1047,6 @@ func (c *Config) Lookup(name string) (*Target, bool) {
 	return nil, false
 }
 
-func targetRef(from, to int) string {
-	if from == to {
-		return "this target"
-	}
-	return fmt.Sprintf("targets[%d]", to)
-}
-
 func validateListen(listen string, authenticated bool) error {
 	if listen == "" {
 		return errors.New("listen is required")
@@ -924,40 +1083,25 @@ func validPort(s string) bool {
 	return err == nil && n != 0
 }
 
-func (a *Auth) validate() []error {
+// validate validates a, the section that label names.
+func (a *Auth) validate(label string) []error {
 	var errs []error
-	if a.TokenExchange != nil {
-		if a.Issuer != "" {
-			errs = append(errs, errors.New("auth: issuer: not allowed with auth: token_exchange, which always uses Temporal Cloud's issuer "+temporalCloudIssuer))
-		}
-		a.Issuer = temporalCloudIssuer
-	}
-	if err := validateURL("auth: resource", a.Resource, false, false); err != nil {
+	if err := validateURL(label+": resource", a.Resource, false, false); err != nil {
 		errs = append(errs, err)
 	}
-	if err := validateURL("auth: issuer", a.Issuer, false, false); err != nil {
+	if err := validateURL(label+": issuer", a.Issuer, false, false); err != nil {
 		errs = append(errs, err)
 	}
 	if strings.TrimSpace(a.Audience) == "" {
-		errs = append(errs, errors.New("auth: audience is required"))
+		errs = append(errs, fmt.Errorf("%s: audience is required", label))
 	}
 	if a.AuthorizationServer != "" {
-		if err := validateURL("auth: authorization_server", a.AuthorizationServer, false, false); err != nil {
+		if err := validateURL(label+": authorization_server", a.AuthorizationServer, false, false); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if len(a.RequiredScopes) == 0 {
-		errs = append(errs, errors.New("auth: required_scopes: at least one scope is required; use your API's scope as it appears in the scope or scp claim of a decoded access token"))
-	}
-	if e := a.TokenExchange; e != nil {
-		for _, f := range []struct{ name, value string }{{"client_id", e.ClientID}, {"audience", e.Audience}} {
-			if strings.TrimSpace(f.value) == "" {
-				errs = append(errs, fmt.Errorf("auth: token_exchange: %s is required", f.name))
-			}
-		}
-		if err := validateSecret("auth: token_exchange: private_key", &e.PrivateKey); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, fmt.Errorf("%s: required_scopes: at least one scope is required; use your API's scope as it appears in the scope or scp claim of a decoded access token", label))
 	}
 	for _, f := range []struct {
 		name   string
@@ -965,7 +1109,7 @@ func (a *Auth) validate() []error {
 	}{{"required_scopes", a.RequiredScopes}, {"scopes_supported", a.ScopesSupported}} {
 		for i, s := range f.scopes {
 			if s == "" || strings.ContainsFunc(s, func(r rune) bool { return r <= ' ' || r == '"' || r == '\\' || r > '~' }) {
-				errs = append(errs, fmt.Errorf(`auth: %s[%d]: %q is not a scope; scopes are non-empty and contain only printable ASCII characters other than space, " and \`, f.name, i, s))
+				errs = append(errs, fmt.Errorf(`%s: %s[%d]: %q is not a scope; scopes are non-empty and contain only printable ASCII characters other than space, " and \`, label, f.name, i, s))
 			}
 		}
 	}

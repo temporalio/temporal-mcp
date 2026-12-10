@@ -170,7 +170,7 @@ func TestCheckConnectionFailureReasons(t *testing.T) {
 				workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
 			}, []string{"a"})
 
-			_, env, err := checkConnection(cfg, clients, newRenderer(t, cfg, slog.New(slog.DiscardHandler)))(ctx, nil, checkConnectionInput{Target: "a"})
+			_, env, err := checkConnection(cfg, clients, newRenderer(t, cfg, slog.New(slog.DiscardHandler)), configTargets{})(ctx, nil, checkConnectionInput{Target: "a"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -297,7 +297,7 @@ func newCertificate(t *testing.T, name string) (cert *x509.Certificate, certPEM,
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, NotAfter: time.Now().Add(time.Hour)}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, NotAfter: time.Now().Add(time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
 	if err != nil {
 		t.Fatal(err)

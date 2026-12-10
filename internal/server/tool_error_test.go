@@ -126,7 +126,7 @@ func TestStartWorkflowRetriesWithOneRequestID(t *testing.T) {
 	}
 	ctx := temporal.WithTool(context.WithValue(t.Context(), targetsKey{}, []string{"a"}), "start_workflow", []string{workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName}, []string{"a"})
 
-	_, env, err := startWorkflow(cfg, clients, newRenderer(t, cfg, slog.New(slog.DiscardHandler)))(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}}, startWorkflowInput{Target: "a", WorkflowID: "w", WorkflowType: "T"})
+	_, env, err := startWorkflow(cfg, clients, newRenderer(t, cfg, slog.New(slog.DiscardHandler)), configTargets{})(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}}, startWorkflowInput{Target: "a", WorkflowID: "w", WorkflowType: "T"})
 
 	if err != nil || !env.Result.Started {
 		t.Fatalf("result = %+v, error = %v; want a started run", env.Result, err)

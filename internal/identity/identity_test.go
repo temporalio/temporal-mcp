@@ -153,7 +153,7 @@ var nop = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 
 func newHandler(a *config.Auth, next http.Handler) (http.Handler, *logBuffer) {
 	logs := &logBuffer{}
-	return RequireToken(a, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})), next), logs
+	return RequireToken(a, false, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})), next), logs
 }
 
 func request(ctx context.Context, h http.Handler, token string) *httptest.ResponseRecorder {
@@ -309,9 +309,7 @@ func TestDiscoversIssuerOnUse(t *testing.T) {
 	}
 
 	t.Setenv("TOKEN_EXCHANGE_KEY", string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(newKey(t))})))
-	a := authConfig("http://" + addr)
-	a.TokenExchange = &config.TokenExchange{PrivateKey: config.Secret{Env: "TOKEN_EXCHANGE_KEY"}}
-	exchange := TokenExchange(a, slog.New(slog.DiscardHandler))
+	exchange := TokenExchange(authConfig("http://"+addr), &config.TokenExchange{PrivateKey: config.Secret{Env: "TOKEN_EXCHANGE_KEY"}}, slog.New(slog.DiscardHandler))
 	up.override("/token", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"access_token":"temporal-token"}`) })
 	caller := &Caller{AccessToken: token(up)}
 	for _, doc := range []string{
@@ -684,13 +682,10 @@ func TestRequireTokenClockSkew(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a := authConfig(idp.URL)
-			if tt.exchange {
-				a.TokenExchange = &config.TokenExchange{}
-			}
 			claims := idp.claims()
 			claims[tt.claim] = tt.at.Unix()
-			if w, _, _ := serve(a, idp.sign(t, claims)); w.Code != tt.want {
+			h := RequireToken(authConfig(idp.URL), tt.exchange, slog.New(slog.DiscardHandler), nop)
+			if w := request(context.Background(), h, idp.sign(t, claims)); w.Code != tt.want {
 				t.Errorf("status = %d, want %d; body %q", w.Code, tt.want, w.Body)
 			}
 		})

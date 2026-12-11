@@ -173,7 +173,7 @@ Required with `auth`, and not allowed without it, since its rules match claims i
   - `allow_writes` (boolean, default `false`): Lets the profile give `start_workflow`, as long as the top-level [`allow_writes`](#allow_writes) is also `true`.
 - `rules` (list, required): Which users get which profile.
   - `claim_name` (string, required): The name of a top-level claim, exactly as in a decoded access token, such as `groups`, `cognito:groups` or `https://example.com/roles`.
-  - `claim_value` (string, required): The value the claim must equal, or contain if the claim is a list. Rules match only strings, so quote a number or boolean, such as `"42"`. A `scope` or `scp` claim counts as a list of its space-separated scopes, so each scope needs its own rule.
+  - `claim_value` (string, required): The value the claim must equal, or contain if the claim is a list. Rules match only strings. A `scope` or `scp` claim counts as a list of its space-separated scopes, so each scope needs its own rule.
   - `profile` (string, required): The name of a profile in `profiles`.
 
 Matching is exact and case-sensitive. A user gets the profile of every rule they match, and profiles combine per target. For example, if one profile gives `get_workflows` on one target and another gives `check_connection` on a second target, the user still doesn't get `get_workflows` on the second target. Agents see only the tools and targets their user can use. A user who matches no rule can still sign in, but can't use anything.

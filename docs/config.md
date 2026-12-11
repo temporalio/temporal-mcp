@@ -155,7 +155,7 @@ These URLs must be `https`, except on `localhost` or a loopback IP address.
 
 Besides `/mcp`, the server serves the document that tells agents where to sign in, at `/.well-known/oauth-protected-resource` followed by the path of `resource`, such as `/.well-known/oauth-protected-resource/mcp`. A reverse proxy in front of the server must pass that path on too.
 
-Each user's agent also needs a client to sign in with. Some agents register one with the provider themselves, where both support it. Otherwise, register a public client (one with no secret) that uses PKCE, with a loopback redirect URI that allows any port, since agents usually pick a random one, and have users enter its client ID in their agent.
+Each user's agent also needs a client to sign in with. If the agent and your provider both support dynamic client registration or client ID metadata documents, the agent sets one up itself. Otherwise, register a public client (one with no secret) that uses PKCE, with a loopback redirect URI that allows any port, since agents usually pick a random one, and have users enter its client ID in their agent.
 
 ## `authorization`
 
@@ -176,7 +176,7 @@ Matching is exact and case-sensitive, and a user gets the profile of every rule 
 
 `start_workflow` is the only tool that writes. A profile gives it only when it lists it in `tools`, sets `workflows` and has its own `allow_writes: true`, and only while the top-level `allow_writes` is `true`. It comes with `list_startable_workflows`, which shows agents the workflows they can start.
 
-Rules should match only claims that users can't set themselves, such as the groups or roles your identity provider assigns. A rule on a claim users can choose, such as `email`, lets them pick their own profile, and a scope says what the client was granted rather than who the user is. Copy `claim_name` and `claim_value` from a real user's decoded access token, since your provider's console may show display names, or claims the token doesn't carry.
+Rules should match only claims that users and their agents can't set, such as the groups or roles your identity provider assigns. A rule on a claim users can choose, such as `email`, lets them pick their own profile, and a scope says what the client was granted rather than who the user is. Copy `claim_name` and `claim_value` from a real user's decoded access token, since your provider's console may show display names, or claims the token doesn't carry.
 
 ## `allow_writes`
 

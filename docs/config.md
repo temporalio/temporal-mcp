@@ -142,6 +142,8 @@ These say where the server serves MCP in HTTP mode. They aren't allowed with `--
 
 A renewed `listen_tls` certificate takes effect without a restart. For load balancer health checks, `GET /healthz` answers 200 without a token.
 
+Without `auth`, only clients on the same machine as the server can reach it, and a container or VM counts as its own machine. A port that Docker publishes (`docker run -p`) forwards to the container's own address, not its loopback, so the connection is refused. On Linux, run the container with `--network host` instead, so that the server listens on the host's loopback. A port that a hypervisor forwards into a VM fails the same way. Reach the VM through an SSH tunnel instead, such as `ssh -L 8080:127.0.0.1:8080 <vm>`, and point the agent at `http://localhost:8080/mcp`. Either way, every process on the agent's machine can use the server.
+
 ## `auth`
 
 Optional, HTTP mode only. With `auth`, every request to `/mcp` needs an access token from your identity provider. Agents learn from the server where to sign users in. The server accepts tokens from only one identity provider, so to accept tokens from two, run two servers with different `resource` URLs. A config with `auth` also needs an [`authorization`](#authorization) section, which decides what each user can do. The [identity and access guide](identity-and-access.md) covers setting up your provider.

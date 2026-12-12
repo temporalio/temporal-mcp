@@ -14,7 +14,8 @@ targets:
     api_key: {env: PAYMENTS_STAGING_API_KEY}
     payload_handling: decode
     codec: payments
-  # Payloads in base64, as Temporal stores them.
+  # Payloads as Temporal stores them: JSON ones, as the default data converter
+  # writes, are shown as JSON, and any others in base64.
   - name: local
     description: Local Temporal dev server.
     address: localhost:7233

@@ -30,6 +30,7 @@ func TestTemporalError(t *testing.T) {
 		{codes.ResourceExhausted, "rate_limited", true},
 		{codes.Unavailable, "temporal_unavailable", true},
 		{codes.PermissionDenied, "permission_denied", false},
+		{codes.FailedPrecondition, "failed_precondition", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.code.String(), func(t *testing.T) {

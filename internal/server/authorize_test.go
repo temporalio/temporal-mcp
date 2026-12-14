@@ -257,13 +257,13 @@ authorization:
 		{
 			name:    "profile without tools or tools_deny, even with allow_writes",
 			token:   sign(map[string]any{"https://acme.example/roles": []any{"Temporal.All"}}),
-			tools:   []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "search_workflows"},
+			tools:   []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_workflows"},
 			targets: []string{"payments-staging"},
 		},
 		{
 			name:    "profile with tools_deny",
 			token:   sign(map[string]any{"https://acme.example/roles": []any{"Temporal.NoHistory"}}),
-			tools:   []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "search_workflows"},
+			tools:   []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_workflows"},
 			targets: []string{"payments-staging"},
 		},
 	}
@@ -501,7 +501,7 @@ func TestNoAuthRequiresAllowWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := connectTo(t, NewMux(s.Server, cfg, logger), http.DefaultTransport)
-	readTools := []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "search_workflows"}
+	readTools := []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_workflows"}
 	for _, tt := range []struct {
 		flags      string
 		wantWrites bool

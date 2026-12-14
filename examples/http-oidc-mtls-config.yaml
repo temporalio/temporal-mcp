@@ -31,6 +31,7 @@ authorization:
         - get_workflows
         - get_workflow_history
         - get_workflow_history_summary
+        - query_workflow
         - get_task_queues
         - search_workflows
         - count_workflows

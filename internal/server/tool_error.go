@@ -63,6 +63,8 @@ func temporalError(err error, t *config.Target, p *peer.Peer, server string) err
 		}
 	case codes.PermissionDenied:
 		e.Code = "permission_denied"
+	case codes.FailedPrecondition:
+		e.Code = "failed_precondition"
 	case codes.DeadlineExceeded:
 		e.Code, e.Retryable = "timeout", true
 	case codes.ResourceExhausted:

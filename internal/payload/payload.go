@@ -1,8 +1,8 @@
 // Package payload renders the payloads in tool responses, and encodes the payloads
-// of workflow input. Payloads are Temporal's customer application data, such as
-// workflow inputs and results, memos, heartbeat details and failure details. Each
-// target's payload_handling says how a response shows them: omitted, passed through
-// as stored, or decoded by the target's codec server.
+// of workflow and query input. Payloads are Temporal's customer application data,
+// such as workflow inputs and results, memos, heartbeat details and failure details.
+// Each target's payload_handling says how a response shows them: omitted, passed
+// through as stored, or decoded by the target's codec server.
 //
 // A tool adds each payload of a response to a Batch, which returns the Field that
 // stands for the payload in the response. It then renders all of the response's
@@ -37,7 +37,7 @@ type Field struct {
 	Error     string  `json:"error,omitempty" jsonschema:"with reason decode_failed: why the payload was not decoded, such as that the codec server could not be reached or responded with an HTTP error"`
 }
 
-// Renderer renders the payloads of each target's tool responses and encodes start_workflow's input.
+// Renderer renders the payloads of each target's tool responses and encodes tool input.
 type Renderer struct {
 	targets map[string]*target
 	logger  *slog.Logger

@@ -72,11 +72,14 @@ func startWorkflowInputSchema() *jsonschema.Schema {
 	return schema
 }
 
-func startWorkflow(cfg *config.Config, clients *temporal.Clients, payloads *payload.Renderer) mcp.ToolHandlerFor[startWorkflowInput, envelope[startWorkflowResult]] {
+func startWorkflow(cfg *config.Config, clients *temporal.Clients, payloads *payload.Renderer, source targetSource) mcp.ToolHandlerFor[startWorkflowInput, envelope[startWorkflowResult]] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in startWorkflowInput) (*mcp.CallToolResult, envelope[startWorkflowResult], error) {
 		var none envelope[startWorkflowResult]
 		t, err := lookupTarget(ctx, cfg, in.Target)
 		if err != nil {
+			return nil, none, err
+		}
+		if err := source.checkRead(ctx, clients, t); err != nil {
 			return nil, none, err
 		}
 		workflows := startableWorkflows(cfg, req, t)

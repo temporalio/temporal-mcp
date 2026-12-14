@@ -28,6 +28,8 @@ const (
 	assertionLifetime  = time.Minute
 	// expiryMargin must outlast a Temporal call that starts with the token, plus clock skew between here and Temporal.
 	expiryMargin = time.Minute
+	// temporalAudience is the audience of the Temporal tokens that the server requests.
+	temporalAudience = "https://saas-api.tmprl.cloud"
 )
 
 // An ExchangeRefusedError is the error of a token exchange that the issuer refused with an HTTP 4xx status other than 429.
@@ -36,16 +38,15 @@ type ExchangeRefusedError struct{ error }
 // An ExchangeRateLimitedError is the error of a token exchange that the issuer rate-limited with an HTTP 429 status.
 type ExchangeRateLimitedError struct{ error }
 
-// TokenExchange returns a function that exchanges a caller's access token from a's issuer for a token for the audience
-// of a's TokenExchange, at the token endpoint of the issuer's discovery document (RFC 8693), authenticating as its
-// client with a private key JWT (RFC 7523), and logs each exchange that fails. Callers with the same access token share
-// an exchange in progress, and reuse its token until expiryMargin before the expires_in of its response; a token whose
-// response has no expires_in is not reused. The function's errors carry no token, key or response body, and are
-// ExchangeRefusedErrors when the issuer refuses the exchange and ExchangeRateLimitedErrors when it rate-limits it.
-func TokenExchange(a *config.Auth, logger *slog.Logger) func(ctx context.Context, caller *Caller) (string, error) {
+// TokenExchange returns a function that exchanges a caller's access token from a's issuer for a Temporal token, at the
+// token endpoint of the issuer's discovery document (RFC 8693), authenticating as e's client with a private key JWT
+// (RFC 7523), and logs each exchange that fails. Callers with the same access token share an exchange in progress, and
+// reuse its token until expiryMargin before the expires_in of its response; a token whose response has no expires_in
+// is not reused. The function's errors carry no token, key or response body, and are ExchangeRefusedErrors when the
+// issuer refuses the exchange and ExchangeRateLimitedErrors when it rate-limits it.
+func TokenExchange(a *config.Auth, e *config.TokenExchange, logger *slog.Logger) func(ctx context.Context, caller *Caller) (string, error) {
 	iss := issuerFor(a, logger)
 	iss.requireTokenURL = true
-	e := a.TokenExchange
 	exchange := func(ctx context.Context, accessToken string) (string, time.Duration, error) {
 		_, tokenURL, err := iss.discover(ctx)
 		if err != nil {
@@ -60,7 +61,7 @@ func TokenExchange(a *config.Auth, logger *slog.Logger) func(ctx context.Context
 			"subject_token":         {accessToken},
 			"subject_token_type":    {accessTokenType},
 			"requested_token_type":  {accessTokenType},
-			"audience":              {e.Audience},
+			"audience":              {temporalAudience},
 			"client_id":             {e.ClientID},
 			"client_assertion_type": {jwtBearerAssertion},
 			"client_assertion":      {assertion},
@@ -105,7 +106,7 @@ func (x *exchangedToken) stale() bool {
 func clientAssertion(e *config.TokenExchange, issuer string) (string, error) {
 	key, err := e.LoadKey()
 	if err != nil {
-		return "", fmt.Errorf("auth: token_exchange: private_key: %w", err)
+		return "", fmt.Errorf("token_exchange: private_key: %w", err)
 	}
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, nil)
 	if err != nil {

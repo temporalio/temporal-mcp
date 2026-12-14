@@ -11,7 +11,7 @@ require (
 	github.com/nexus-rpc/sdk-go v0.8.0
 	go.temporal.io/api v1.64.3
 	go.temporal.io/cloud-sdk v0.24.0
-	go.temporal.io/sdk v1.51.0
+	go.temporal.io/sdk v1.52.0
 	go.temporal.io/server v1.32.2
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/net v0.63.0

@@ -162,6 +162,7 @@ func TestListAvailableTargets(t *testing.T) {
 					"payload_handling": "passthrough",
 				},
 			},
+			"error": nil,
 		},
 		"complete":  true,
 		"next_call": nil,

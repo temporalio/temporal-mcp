@@ -1,7 +1,7 @@
 // Package temporal provides one Temporal client per target, plus a Cloud Ops API
-// client for each Temporal Cloud target with an API key or token exchange, and limits
-// the calls each tool can make through them. Each call's API key or Temporal token
-// comes from a credential that sees the caller.
+// client for each Temporal Cloud target with an API key, or one for a token exchange
+// config, and limits the calls each tool can make through them. Each call's API key
+// or Temporal token comes from a credential that sees the caller.
 package temporal
 
 import (
@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -35,8 +36,12 @@ import (
 // Clients holds a Temporal client for each target.
 type Clients struct {
 	name   string
+	mu     sync.Mutex
 	byName map[string]client.Client
 	cloud  map[string]*cloudclient.Client
+	// With a token exchange config: the Cloud Ops API client, and how to dial a namespace.
+	ops  *cloudclient.Client
+	dial func(config.Target) (client.Client, error)
 }
 
 // An Option changes how NewClients connects. Options are for tests.
@@ -57,17 +62,18 @@ func WithPlaintextCloudOpsAPI(address string) Option {
 	return func(o *options) { o.cloudOpsAddress = address }
 }
 
-// NewClients returns the clients for cfg's targets. Their calls carry name in
-// the client-name header, the ToolCallIDHeader and ToolCallNameHeader headers
-// WithTool describes, and version followed by the modes in the client-version
-// header, such as
+// NewClients returns the clients for cfg's targets or, with a token exchange
+// config, a Cloud Ops API client, and Temporal clients that Namespace creates.
+// Their calls carry name in the client-name header, the ToolCallIDHeader and
+// ToolCallNameHeader headers WithTool describes, and version followed by the
+// modes in the client-version header, such as
 // "1.4.0 (transport=https; sso=true; issuer=id.example.com; credential=api_key)",
 // where transport is mcpTransport (stdio, http or https), sso and issuer come
 // from cfg.Auth with the issuer's host escaped by escapeIssuer, and credential is
-// api_key, mtls, token_exchange or none. The gRPC user agent starts with name, a slash and the
-// client-version. The clients log to logger. It fails if a client certificate
-// cannot be loaded, if a target's address cannot be parsed, or if a Cloud Ops
-// API client cannot be created, and then closes the clients it created.
+// api_key, mtls, token_exchange or none. The gRPC user agent starts with name, a
+// slash and the client-version. The clients log to logger. It fails if a client
+// certificate cannot be loaded, if a target's address cannot be parsed, or if a
+// Cloud Ops API client cannot be created, and then closes the clients it created.
 func NewClients(cfg *config.Config, mcpTransport, name, version string, logger *slog.Logger, opts ...Option) (*Clients, error) {
 	var o options
 	for _, opt := range opts {
@@ -78,11 +84,20 @@ func NewClients(cfg *config.Config, mcpTransport, name, version string, logger *
 		issuer, _ := url.Parse(cfg.Auth.Issuer)
 		sso = "sso=true; issuer=" + escapeIssuer(issuer.Hostname())
 	}
-	var exchange credential
-	if cfg.TokenExchange() != nil {
-		exchange = exchangeCredential(identity.TokenExchange(cfg.Auth, logger))
-	}
 	c := &Clients{name: name, byName: map[string]client.Client{}, cloud: map[string]*cloudclient.Client{}}
+	if e := cfg.TokenExchange; e != nil {
+		cred := exchangeCredential(identity.TokenExchange(cfg.Auth, e, logger))
+		clientVersion := fmt.Sprintf("%s (transport=%s; %s; credential=token_exchange)", version, mcpTransport, sso)
+		c.dial = func(t config.Target) (client.Client, error) {
+			return lazyClient(t, name, clientVersion, cred, o.rootCAs, logger)
+		}
+		ops, err := cloudOpsClient(config.Target{}, name, clientVersion, cred, o.cloudOpsAddress)
+		if err != nil {
+			return nil, err
+		}
+		c.ops = ops
+		return c, nil
+	}
 	var errs []error
 	for i, t := range cfg.Targets {
 		credentialMode := "none"
@@ -92,8 +107,6 @@ func NewClients(cfg *config.Config, mcpTransport, name, version string, logger *
 			credentialMode = "api_key"
 		case t.TLS != nil:
 			credentialMode = "mtls"
-		case exchange != nil:
-			credentialMode, cred = "token_exchange", exchange
 		}
 		clientVersion := fmt.Sprintf("%s (transport=%s; %s; credential=%s)", version, mcpTransport, sso, credentialMode)
 		if t.TLS != nil {
@@ -142,12 +155,42 @@ func escapeIssuer(issuer string) string {
 
 // Close closes the clients' connections, which fails the calls in progress through them.
 func (c *Clients) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, cl := range c.byName {
 		cl.Close()
 	}
 	for _, ops := range c.cloud {
 		ops.Close()
 	}
+	if c.ops != nil {
+		c.ops.Close()
+	}
+}
+
+// maxNamespaces is the most namespaces whose clients Clients keeps between tool calls with a token exchange config.
+const maxNamespaces = 100
+
+// Namespace returns, with a token exchange config, the clients for one tool call on the namespace t: c's Cloud Ops API
+// client and a client that dials t with the caller's Temporal token, which c keeps for later calls while it keeps
+// clients for fewer than maxNamespaces namespaces, and otherwise closes once ctx is done. It fails if t's address
+// cannot be parsed.
+func (c *Clients) Namespace(ctx context.Context, t config.Target) (*Clients, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cl, ok := c.byName[t.Name]
+	if !ok {
+		var err error
+		if cl, err = c.dial(t); err != nil {
+			return nil, err
+		}
+		if len(c.byName) < maxNamespaces {
+			c.byName[t.Name] = cl
+		} else {
+			context.AfterFunc(ctx, cl.Close)
+		}
+	}
+	return &Clients{name: c.name, byName: map[string]client.Client{t.Name: cl}, ops: c.ops}, nil
 }
 
 // A credential returns the API key or Temporal token for each Temporal call to target; caller is nil without auth.
@@ -226,6 +269,8 @@ func lazyClient(t config.Target, name, clientVersion string, cred credential, ro
 
 // Client returns the client for the target with the given name.
 func (c *Clients) Client(name string) client.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.byName[name]
 }
 
@@ -240,9 +285,12 @@ func (c *Clients) Identity(ctx context.Context) string {
 }
 
 // CloudOps returns the Temporal Cloud Ops API client for the target with the given name, or nil if the target is not
-// on Temporal Cloud or has neither an API key nor token exchange.
+// on Temporal Cloud or has no API key. With a token exchange config, it returns the one client for every target.
 func (c *Clients) CloudOps(name string) cloudservice.CloudServiceClient {
 	ops, ok := c.cloud[name]
+	if c.ops != nil {
+		ops, ok = c.ops, true
+	}
 	if !ok {
 		return nil
 	}
@@ -322,10 +370,15 @@ type tool struct {
 // RPCs whose requests lack the field, such as ListNamespaces and the Nexus
 // endpoint RPCs, are limited only by the RPC list.
 // A Temporal call whose context lacks a tool is rejected.
-// The context gets a random ID that every Temporal call made in it carries in
+// The context keeps the tool call ID that ctx already has, or else gets a
+// random ID, and every Temporal call made in it carries that ID in
 // ToolCallIDHeader, with name in ToolCallNameHeader.
 func WithTool(ctx context.Context, name string, rpcs, targets []string) context.Context {
-	return context.WithValue(ctx, toolKey{}, tool{name, rpcs, targets, uuid.NewString()})
+	t, ok := ctx.Value(toolKey{}).(tool)
+	if !ok {
+		t.callID = uuid.NewString()
+	}
+	return context.WithValue(ctx, toolKey{}, tool{name, rpcs, targets, t.callID})
 }
 
 type callsKey struct{}
@@ -351,6 +404,9 @@ func identify(name, clientVersion string) grpc.UnaryClientInterceptor {
 	}
 }
 
+// restrictToTool limits the calls of the client for the named target and namespace. The Cloud Ops API client of a token
+// exchange config has neither, and may call the namespace of any of the tool's targets, which are named after their
+// namespaces.
 func restrictToTool(target, namespace string) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		t, ok := ctx.Value(toolKey{}).(tool)
@@ -360,10 +416,15 @@ func restrictToTool(target, namespace string) grpc.UnaryClientInterceptor {
 		if !slices.Contains(t.rpcs, method) {
 			return status.Errorf(codes.PermissionDenied, "tool %s is not allowed to call %s", t.name, method)
 		}
-		if !slices.Contains(t.targets, target) {
+		r, namespaced := req.(interface{ GetNamespace() string })
+		target, namespace := target, namespace
+		if target == "" && namespaced {
+			target, namespace = r.GetNamespace(), r.GetNamespace()
+		}
+		if (target != "" || namespaced) && !slices.Contains(t.targets, target) {
 			return status.Errorf(codes.PermissionDenied, "tool %s is not allowed to call target %s", t.name, target)
 		}
-		if r, ok := req.(interface{ GetNamespace() string }); ok && r.GetNamespace() != namespace {
+		if namespaced && r.GetNamespace() != namespace {
 			return status.Errorf(codes.PermissionDenied, "tool %s is not allowed to call namespace %q through target %s", t.name, r.GetNamespace(), target)
 		}
 		if n, ok := ctx.Value(callsKey{}).(*atomic.Int64); ok {

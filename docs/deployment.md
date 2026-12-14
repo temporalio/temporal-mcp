@@ -1,7 +1,7 @@
 # Deploy Temporal MCP
 
-Temporal MCP is a self-hosted gateway between MCP clients and the
-Temporal namespaces named in its configuration. This guide explains the
+Temporal MCP is a self-hosted gateway between MCP clients and Temporal
+namespaces. This guide explains the
 infrastructure and security decisions required to run it. For individual YAML
 fields, see the [config reference](config.md).
 
@@ -25,12 +25,13 @@ not expose plain HTTP on the network.
 With Temporal Cloud namespaces, a centrally hosted server can instead use
 [token exchange](identity-and-access.md#token-exchange), where users sign in
 through Temporal Cloud and the server calls Temporal as each of them, so
-Temporal checks each user's own permissions. The target credentials,
-identity-provider registration, and profiles and rules that this guide
-describes then do not apply, the config has no issuer, and access tokens carry
-Temporal Cloud's `https://login.tmprl.cloud/` in their `iss` claim. On
-[Kubernetes](#kubernetes), the `auth.token_exchange` private key goes in a
-Secret in place of the target credentials. The
+Temporal checks each user's own permissions and each user sees only the
+namespaces they can read. The target credentials, identity-provider
+registration, and profiles and rules that this guide describes do not apply to
+a [token exchange config](token-exchange-config.md). On
+[Kubernetes](#kubernetes), the
+`token_exchange` private key goes in a Secret in place of the target
+credentials. The
 [token exchange example](../examples/http-token-exchange-config.yaml) shows a
 complete config.
 
@@ -140,10 +141,10 @@ test and verify the deployment.
    values file, they instead reload it with
    [`--watch-config`](config.md#--watch-config) once Kubernetes updates the
    config they see, which can take a minute or more, and restart only when
-   `listen`, `listen_tls`, `auth`, `audit_log_file` or `error_log_file`
-   changes. A pod keeps the environment it started with, so a config that
-   reads a new `env` secret, for example a key added to a Secret that
-   `envFrom` maps, takes effect only once the pods restart, such as with
+   `listen`, `listen_tls`, `auth`, `token_exchange`, `audit_log_file` or
+   `error_log_file` changes. A pod keeps the environment it started with, so a
+   config that reads a new `env` secret, for example a key added to a Secret
+   that `envFrom` maps, takes effect only once the pods restart, such as with
    `kubectl rollout restart deployment/temporal-mcp`. With `watchConfig`, mount
    Secrets with `volumes` and `volumeMounts` and read them with `file` secrets
    instead, and update a Secret before the config that reads it. Changing only
@@ -184,9 +185,9 @@ files that targets name. Changes to targets, workflow files, identity provider
 settings, profiles, or rules require a restart. With
 [`--watch-config`](config.md#--watch-config), the server instead reloads the
 configuration when the config file changes or it gets SIGHUP, so only changes
-to `listen`, `listen_tls`, the identity provider settings in `auth`,
-`audit_log_file` and `error_log_file`, or a new `env` secret, require a
-restart. The server does not watch the workflow files, so with
+to `listen`, `listen_tls`, the identity provider settings in `auth` or
+`token_exchange`, `audit_log_file` and `error_log_file`, or a new `env` secret,
+require a restart. The server does not watch the workflow files, so with
 `--watch-config`, send it SIGHUP after changing only a workflow file.
 
 File-backed target secrets are read on use, and TLS certificates are loaded for

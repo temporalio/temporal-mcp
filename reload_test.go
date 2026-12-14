@@ -116,7 +116,7 @@ func TestCheckRestartOnly(t *testing.T) {
 func TestTargetChanges(t *testing.T) {
 	// parse returns a token exchange config whose namespace orders.acct has settings.
 	parse := func(settings string) *config.Config {
-		cfg, err := config.Parse([]byte("listen: 0.0.0.0:8443\ntoken_exchange: {resource: https://mcp.example.com/mcp, audience: a, required_scopes: [s], client_id: c, private_key: {file: k}}\nnamespaces:\n  orders.acct: "+settings+"\n"), "")
+		cfg, err := config.Parse([]byte("listen: 0.0.0.0:8443\ntoken_exchange: {resource: https://mcp.example.com/mcp, required_scopes: [s], client_id: c, private_key: {file: k}}\nnamespaces:\n  orders.acct: "+settings+"\n"), "")
 		if err != nil {
 			t.Fatal(err)
 		}

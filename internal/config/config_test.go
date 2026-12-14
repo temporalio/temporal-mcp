@@ -141,7 +141,6 @@ func TestParseValid(t *testing.T) {
 func TestParseTokenExchange(t *testing.T) {
 	cfg, err := Parse([]byte(validSettings+`token_exchange:
   resource: https://mcp.example.com/mcp
-  audience: https://mcp.example.com/mcp
   required_scopes: [temporal.read]
   client_id: client
   private_key: {file: client.key}
@@ -163,7 +162,6 @@ namespaces:
 		Auth: &Auth{Resource: "https://mcp.example.com/mcp", Issuer: "https://login.tmprl.cloud/", Audience: "https://mcp.example.com/mcp", RequiredScopes: []string{"temporal.read"}},
 		TokenExchange: &TokenExchange{
 			Resource:       "https://mcp.example.com/mcp",
-			Audience:       "https://mcp.example.com/mcp",
 			RequiredScopes: []string{"temporal.read"},
 			ClientID:       "client",
 			PrivateKey:     Secret{File: "testdata/client.key"},
@@ -959,6 +957,7 @@ func TestParseTokenExchangeInvalid(t *testing.T) {
 				validTargets + validAuthorization + "namespaces:\n  a.acct: {description: x, tls_server_name: a}\n",
 			want: []string{
 				"field issuer not found in type config.TokenExchange",
+				"field audience not found in type config.TokenExchange",
 				"field targets not found in type config.tokenExchangeFile",
 				"field authorization not found in type config.tokenExchangeFile",
 				"field description not found in type config.NamespaceSettings",
@@ -989,7 +988,7 @@ namespaces:
 		{
 			name: "token exchange with no value",
 			yaml: "listen: 0.0.0.0:8443\ntoken_exchange:\n",
-			want: []string{"token_exchange: resource is required", "token_exchange: audience is required", "token_exchange: client_id is required", "token_exchange: private_key: exactly one of env or file is required"},
+			want: []string{"token_exchange: resource is required", "token_exchange: client_id is required", "token_exchange: private_key: exactly one of env or file is required"},
 		},
 		{
 			name: "workflow files with another field in two namespaces",

@@ -53,12 +53,9 @@ func newTestIssuer(t *testing.T, token http.HandlerFunc) (string, func(claims ma
 	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv.URL, func(claims map[string]any) string {
-		claims = maps.Clone(claims)
-		if _, ok := claims["scope"]; !ok {
-			claims["scope"] = "temporal.read"
-		}
-		claims["iss"], claims["sub"], claims["aud"], claims["exp"] = srv.URL, "alice", "operator", time.Now().Add(time.Hour).Unix()
-		b, err := json.Marshal(claims)
+		all := map[string]any{"iss": srv.URL, "sub": "alice", "aud": "operator", "exp": time.Now().Add(time.Hour).Unix(), "scope": "temporal.read"}
+		maps.Copy(all, claims)
+		b, err := json.Marshal(all)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -8,8 +8,9 @@ the server needs the same small set of token properties from each one. With
 so the setup for the organization's own identity provider in Components,
 Requirements, Registration and Configuration does not apply, and in
 [Token checks](#token-checks), `iss` must equal `https://login.tmprl.cloud/`
-rather than `auth.issuer`, and the audience and scopes are those in the config's
-`token_exchange` section.
+rather than `auth.issuer`, `aud` must contain `token_exchange.resource` rather
+than `auth.audience`, and the scopes are those in the config's `token_exchange`
+section.
 
 For server placement and target credentials, see [Deployment](deployment.md).
 For a complete configuration, see the

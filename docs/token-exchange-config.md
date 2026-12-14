@@ -9,7 +9,6 @@ A config file with a top-level `token_exchange` section is a token exchange conf
 ```yaml
 token_exchange:
   resource: <url>
-  audience: <string>
   required_scopes: [ <string>, ... ]
   client_id: <string>
   private_key: <secret>
@@ -43,7 +42,7 @@ See the [config reference](config.md#config-file-layout) for additional notation
 
 ## `token_exchange`
 
-Required. Users sign in through Temporal Cloud's identity provider (`https://login.tmprl.cloud/`), and `resource`, `audience` and `required_scopes` work the same as in [`auth`](config.md#auth).
+Required. Users sign in through Temporal Cloud's identity provider (`https://login.tmprl.cloud/`), and `resource` and `required_scopes` work the same as in [`auth`](config.md#auth). Access tokens must carry `resource` in their `aud` claim.
 
 - `client_id` (string, required): The server's client ID at Temporal Cloud's identity provider.
 - `private_key` (secret, required): Where to read that client's PEM RSA private key, in PKCS #1 or PKCS #8 form. The server does not start if it cannot read or parse the key.

@@ -239,7 +239,6 @@ codecs:
   orders: {endpoint: %s}
 token_exchange:
   resource: https://mcp.example.com/mcp
-  audience: operator
   required_scopes: [temporal.read]
   client_id: temporal-mcp
   private_key: {file: %q}
@@ -278,12 +277,20 @@ namespaces:
 	t.Cleanup(srv.Close)
 	sessions := map[string]*mcp.ClientSession{}
 	for _, caller := range []string{"alice", "erin", "bob", "carol", "dave", "frank"} {
-		token := sign(map[string]any{"email": caller + "@acme.example"})
+		token := sign(map[string]any{"email": caller + "@acme.example", "aud": "https://mcp.example.com/mcp"})
 		callers[token] = caller
 		if sessions[caller], err = mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", HTTPClient: &http.Client{Transport: bearer(token)}}, nil); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { sessions[caller].Close() })
+	}
+	resp, err := (&http.Client{Transport: bearer(sign(map[string]any{"aud": "operator"}))}).Post(srv.URL+"/mcp", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("WWW-Authenticate"); resp.StatusCode != http.StatusUnauthorized || !strings.Contains(got, `error="invalid_token"`) {
+		t.Errorf("token for an audience other than the resource: status %d, WWW-Authenticate %q; want 401 with invalid_token", resp.StatusCode, got)
 	}
 	call := func(caller, tool string, args map[string]any) *mcp.CallToolResult {
 		res, err := sessions[caller].CallTool(t.Context(), &mcp.CallToolParams{Name: tool, Arguments: args})

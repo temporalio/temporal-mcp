@@ -182,12 +182,11 @@ type tokenExchangeFile struct {
 	Namespaces map[string]NamespaceSettings `yaml:"namespaces"`
 }
 
-// TokenExchange makes the server accept access tokens from Temporal Cloud's issuer, which Resource, Audience
-// and RequiredScopes check as Auth's do, and exchange each one for a Temporal token (RFC 8693), authenticating
-// to the issuer as ClientID with a private key JWT (RFC 7523).
+// TokenExchange makes the server accept access tokens from Temporal Cloud's issuer, checked as Auth's are, against
+// RequiredScopes and with Resource as the audience, and exchange each one for a Temporal token (RFC 8693),
+// authenticating to the issuer as ClientID with a private key JWT (RFC 7523).
 type TokenExchange struct {
 	Resource       string   `yaml:"resource"`
-	Audience       string   `yaml:"audience"`
 	RequiredScopes []string `yaml:"required_scopes"`
 	ClientID       string   `yaml:"client_id"`
 	// PrivateKey says where to read the PEM RSA private key that the server signs its client assertions with.
@@ -515,7 +514,7 @@ func parseTokenExchange(data []byte, dir string) (*Config, error) {
 	if err := f.emptyPresentSections(&keys.settingsKeyNodes); err != nil {
 		return nil, err
 	}
-	cfg := &Config{Settings: f.Settings, Auth: &Auth{Resource: e.Resource, Issuer: temporalCloudIssuer, Audience: e.Audience, RequiredScopes: e.RequiredScopes}, TokenExchange: e}
+	cfg := &Config{Settings: f.Settings, Auth: &Auth{Resource: e.Resource, Issuer: temporalCloudIssuer, Audience: e.Resource, RequiredScopes: e.RequiredScopes}, TokenExchange: e}
 	errs := append(f.validateHTTP(true), cfg.Auth.validate("token_exchange")...)
 	if strings.TrimSpace(e.ClientID) == "" {
 		errs = append(errs, errors.New("token_exchange: client_id is required"))
@@ -728,6 +727,9 @@ func (c *Config) validateHTTP() error {
 	errs := c.Settings.validateHTTP(c.Auth != nil)
 	if c.Auth != nil {
 		errs = append(errs, c.Auth.validate("auth")...)
+		if strings.TrimSpace(c.Auth.Audience) == "" {
+			errs = append(errs, errors.New("auth: audience is required"))
+		}
 	}
 	switch {
 	case c.Auth != nil && c.Authorization == nil:
@@ -1091,9 +1093,6 @@ func (a *Auth) validate(label string) []error {
 	}
 	if err := validateURL(label+": issuer", a.Issuer, false, false); err != nil {
 		errs = append(errs, err)
-	}
-	if strings.TrimSpace(a.Audience) == "" {
-		errs = append(errs, fmt.Errorf("%s: audience is required", label))
 	}
 	if a.AuthorizationServer != "" {
 		if err := validateURL(label+": authorization_server", a.AuthorizationServer, false, false); err != nil {

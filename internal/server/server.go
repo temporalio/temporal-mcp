@@ -54,8 +54,8 @@ func boundPageSize(p *jsonschema.Schema) {
 // the SDK validates arguments as float64, in which math.MaxInt64 rounds up to 2^63 and overflows an int64.
 const maxJSONInteger = 1<<53 - 1
 
-// maxListItems is the most items a list argument, such as get_workflows' workflows, may have, and the most entries
-// each list in a get_workflow_history_summary result has.
+// maxListItems is the most items a list argument, such as get_workflows' workflows, may have, and the most entries a
+// cut result list has, such as each list in a get_workflow_history_summary result or get_schedules' running_workflows.
 const maxListItems = 50
 
 // boundList limits p, a list property, to 1 to maxListItems items, and key, the schema of each item's key, to a
@@ -217,6 +217,27 @@ func addTools(s *toolServer) []string {
 		cloudservice.CloudService_GetNamespace_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[listSearchAttributesInput, envelope[searchAttributeList]] {
 		return listSearchAttributes(sn.cfg, sn.clients, sn.names)
+	})), addTool(s, &mcp.Tool{
+		Name:        "search_schedules",
+		Description: fmt.Sprintf("Search a target's schedules with a Visibility query (every schedule without one) and return a page of them, at most page_size and never more than %d. Each has schedule_id, the workflow_type of the runs it starts, whether it is paused, its notes, next_action_time, the next time its spec gives (null if none), and, over its latest starts that the Temporal server keeps for this list (up to 5): latest_action, the latest of them, with start_workflow_result, the run it started, which get_workflows takes as an item of workflows, and start_workflow_status, the status of the workflow's latest run, which is a later run than the one started if the workflow retried or continued as new (get_workflows reads the latest run when given only its workflow_id); recent_action_counts, how many of them have each start_workflow_status; and oldest_action_time, when the oldest of them started (null, like latest_action, if there are none). get_schedules has the rest. For the next page, call next_call's tool with its arguments unchanged.", maxPageSize),
+		Annotations: readOnlyAnnotations,
+		InputSchema: searchSchedulesInputSchema(),
+	}, []string{
+		workflowservice.WorkflowService_ListSchedules_FullMethodName,
+		workflowservice.WorkflowService_ListWorkflowExecutions_FullMethodName,
+	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[searchSchedulesInput, envelope[scheduleSearch]] {
+		return searchSchedules(sn.cfg, sn.clients)
+	})), addTool(s, &mcp.Tool{
+		Name:         "get_schedules",
+		Description:  fmt.Sprintf("Get up to %d schedules, each with spec, when it starts runs; action, the workflow it starts (each start appends a timestamp to workflow_id; Temporal servers so far ignore policies.keep_original_workflow_id); policies; state, such as whether it is paused and its notes; and info, what it has done and will do. spec gives cron strings and calendars as structured_calendar entries, each matching the times whose every field is in one of that field's ranges, where an empty year list matches every year and an empty list in any other field matches nothing. info counts the runs the schedule started (action_count) and the starts it skipped because they missed the catchup window (missed_catchup_window), because of its overlap policy (overlap_skipped) or because its buffer was full (buffer_dropped). running_workflows lists, newest first, up to %d of the runs that Visibility shows running with TemporalScheduledById set to the schedule's ID, which a workflow keeps when it retries or continues as new, so each is the current run of a workflow the schedule started. complete is false when any schedule's running_workflows lists fewer than all of them. recent_actions lists its latest starts, oldest first, each with start_workflow_result, the run it started, which get_workflows takes as an item of workflows, and start_workflow_status, the status of that workflow's latest run, which is a later run than the one started if the workflow retried or continued as new (get_workflows reads the latest run when given only its workflow_id). future_action_times lists the next times its spec gives, no more than remaining_actions of them when limited_actions is true. result has an entry for each ID in schedule_ids, in the order given. An ID that the Temporal server reports not found or invalid gets an error in its entry and no schedule, while the other entries are unaffected. Any other error reading a schedule fails the whole call, and its message starts with the schedule's path, such as schedule_ids[3].", maxListItems, maxListItems),
+		Annotations:  readOnlyAnnotations,
+		InputSchema:  getSchedulesInputSchema(),
+		OutputSchema: getSchedulesOutputSchema(),
+	}, []string{
+		workflowservice.WorkflowService_DescribeSchedule_FullMethodName,
+		workflowservice.WorkflowService_ListWorkflowExecutions_FullMethodName,
+	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[getSchedulesInput, envelope[[]scheduleEntry]] {
+		return getSchedules(sn.cfg, sn.clients, sn.payloads)
 	})), addTool(s, &mcp.Tool{
 		Name:        "list_startable_workflows",
 		Description: "List the workflows you can start on a target with start_workflow: each one's type, the task queue its runs start on, and, if whoever runs this server gives them, a description and input_schema, a JSON Schema for each of the workflow's arguments in order. This server does not check start_workflow's input against input_schema.",

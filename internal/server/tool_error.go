@@ -76,16 +76,19 @@ func temporalError(err error, t *config.Target, p *peer.Peer, server string) err
 }
 
 // itemError returns err, from reading item i of the list argument named list, as that item's error if it is a
-// not_found or invalid_argument toolError, and otherwise as the error that fails the whole call, prefixing a
-// toolError's message with the item's path, such as workflows[3].
+// not_found or invalid_argument toolError, and otherwise as callError gives it.
 func itemError(err error, list string, i int) (*toolError, error) {
-	var te *toolError
-	if !errors.As(err, &te) {
-		return nil, err
-	}
-	if te.Code == "not_found" || te.Code == "invalid_argument" {
+	if te := (*toolError)(nil); errors.As(err, &te) && (te.Code == "not_found" || te.Code == "invalid_argument") {
 		return te, nil
 	}
-	te.Message = fmt.Sprintf("%s[%d]: %s", list, i, te.Message)
-	return nil, err
+	return nil, callError(err, list, i)
+}
+
+// callError returns err, from reading item i of the list argument named list, as the error that fails the whole call,
+// prefixing a toolError's message with the item's path, such as workflows[3].
+func callError(err error, list string, i int) error {
+	if te := (*toolError)(nil); errors.As(err, &te) {
+		te.Message = fmt.Sprintf("%s[%d]: %s", list, i, te.Message)
+	}
+	return err
 }

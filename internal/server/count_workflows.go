@@ -46,7 +46,7 @@ func countWorkflows(cfg *config.Config, clients *temporal.Clients) mcp.ToolHandl
 			return clients.Client(t.Name).WorkflowService().CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: t.Namespace, Query: query}, opts...)
 		})
 		if err != nil {
-			return nil, envelope[workflowCount]{}, queryError(err, cfg, req, t)
+			return nil, envelope[workflowCount]{}, queryError(err, searchAttributesHint(cfg, req, t, ""))
 		}
 		count := workflowCount{Count: resp.GetCount(), Groups: []countGroup{}}
 		for _, g := range resp.GetGroups() {

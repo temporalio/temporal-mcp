@@ -3007,25 +3007,27 @@ func TestToolsOnDevServer(t *testing.T) {
 			}
 			return len(ordersDesc.Info.RecentActions) == 2 && pausedDesc.Info.LastUpdateAt.After(pausedDesc.Info.CreatedAt)
 		})
-		waitUntil(ctx, t, "the clock to reach the next whole second after the second run started, so the third run gets its own workflow ID", func() bool {
-			return !time.Now().Before(ordersDesc.Info.RecentActions[1].ActualTime.Truncate(time.Second).Add(time.Second))
-		})
-		if err := orders.Trigger(ctx, client.ScheduleTriggerOptions{Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL}); err != nil {
-			t.Fatal(err)
-		}
-		waitUntil(ctx, t, "the third triggered run to start", func() bool {
-			if ordersDesc, err = orders.Describe(ctx); err != nil {
+		for starts := 3; starts <= 4; starts++ {
+			waitUntil(ctx, t, fmt.Sprintf("the clock to reach the next whole second after run %d started, so run %d gets its own workflow ID", starts-1, starts), func() bool {
+				return !time.Now().Before(ordersDesc.Info.RecentActions[starts-2].ActualTime.Truncate(time.Second).Add(time.Second))
+			})
+			if err := orders.Trigger(ctx, client.ScheduleTriggerOptions{Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL}); err != nil {
 				t.Fatal(err)
 			}
-			return len(ordersDesc.Info.RecentActions) == 3
-		})
-		first, second, third := ordersDesc.Info.RecentActions[0], ordersDesc.Info.RecentActions[1], ordersDesc.Info.RecentActions[2]
-		// The scheduler does not track a run that overlaps under AllowAll, so it keeps showing the second run Running.
+			waitUntil(ctx, t, fmt.Sprintf("triggered run %d to start", starts), func() bool {
+				if ordersDesc, err = orders.Describe(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return len(ordersDesc.Info.RecentActions) == starts
+			})
+		}
+		first, second, third, fourth := ordersDesc.Info.RecentActions[0], ordersDesc.Info.RecentActions[1], ordersDesc.Info.RecentActions[2], ordersDesc.Info.RecentActions[3]
+		// The scheduler does not track a run that overlaps under AllowAll, so it keeps showing the second and fourth runs Running.
 		if err := c.TerminateWorkflow(ctx, second.StartWorkflowResult.WorkflowID, "", "stopped by test"); err != nil {
 			t.Fatal(err)
 		}
-		waitUntil(ctx, t, "Visibility to show the first and third runs running and the second terminated", func() bool {
-			for status, want := range map[string]int64{"Running": 2, "Terminated": 1} {
+		waitUntil(ctx, t, "Visibility to show the first, third and fourth runs running and the second terminated", func() bool {
+			for status, want := range map[string]int64{"Running": 3, "Terminated": 1} {
 				n, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Query: "TemporalScheduledById = 'orders-schedule' AND ExecutionStatus = '" + status + "'"})
 				if err != nil {
 					t.Fatal(err)
@@ -3036,7 +3038,18 @@ func TestToolsOnDevServer(t *testing.T) {
 			}
 			return true
 		})
-		waitUntil(ctx, t, "Visibility to show both schedules and their three starts", func() bool {
+		// Deleting the fourth run drops its Visibility record, as the end of the namespace's retention period does.
+		if _, err := c.WorkflowService().DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{Namespace: "default", WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: fourth.StartWorkflowResult.WorkflowID}}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(ctx, t, "Visibility to drop the fourth run", func() bool {
+			n, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Query: "WorkflowId = '" + fourth.StartWorkflowResult.WorkflowID + "'"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n.GetCount() == 0
+		})
+		waitUntil(ctx, t, "Visibility to show both schedules and their four starts", func() bool {
 			iter, err := c.ScheduleClient().List(ctx, client.ScheduleListOptions{})
 			if err != nil {
 				t.Fatal(err)
@@ -3049,7 +3062,7 @@ func TestToolsOnDevServer(t *testing.T) {
 				}
 				n, starts = n+1, starts+len(s.RecentActions)
 			}
-			return n == 2 && starts == 3
+			return n == 2 && starts == 4
 		})
 
 		at := func(t time.Time) any { return t.Format(time.RFC3339Nano) }
@@ -3061,7 +3074,7 @@ func TestToolsOnDevServer(t *testing.T) {
 		}
 		ordersEntry := map[string]any{
 			"schedule_id": "orders-schedule", "workflow_type": "OrderWorkflow", "paused": false, "notes": "", "next_action_time": "2099-01-01T09:30:00Z",
-			"latest_action": recentOf(third, "Running"), "recent_action_counts": map[string]any{"Running": 2.0, "Terminated": 1.0}, "oldest_action_time": at(first.ActualTime),
+			"latest_action": recentOf(fourth, "Unspecified"), "recent_action_counts": map[string]any{"Running": 2.0, "Terminated": 1.0, "Unspecified": 1.0}, "oldest_action_time": at(first.ActualTime),
 		}
 		pausedEntry := map[string]any{
 			"schedule_id": "paused-schedule", "workflow_type": "waitForSignal", "paused": true, "notes": "paused for maintenance", "next_action_time": "2099-01-01T00:15:00Z",
@@ -3118,9 +3131,9 @@ func TestToolsOnDevServer(t *testing.T) {
 			"policies": map[string]any{"overlap_policy": "Skip", "catchup_window": "600s", "pause_on_failure": false, "keep_original_workflow_id": false},
 			"state":    map[string]any{"paused": false, "notes": "", "limited_actions": false, "remaining_actions": 0.0},
 			"info": map[string]any{
-				"action_count": 3.0, "missed_catchup_window": 0.0, "overlap_skipped": 0.0, "buffer_dropped": 0.0,
+				"action_count": 4.0, "missed_catchup_window": 0.0, "overlap_skipped": 0.0, "buffer_dropped": 0.0,
 				"running_workflows":   []any{runOf(third), run},
-				"recent_actions":      []any{recentOf(first, "Running"), recentOf(second, "Terminated"), recentOf(third, "Running")},
+				"recent_actions":      []any{recentOf(first, "Running"), recentOf(second, "Terminated"), recentOf(third, "Running"), recentOf(fourth, "Unspecified")},
 				"future_action_times": []any{"2099-01-01T09:30:00Z"},
 				"create_time":         at(ordersDesc.Info.CreatedAt),
 				"update_time":         nil,

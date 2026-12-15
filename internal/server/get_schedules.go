@@ -1,4 +1,4 @@
-// The get_schedules tool, which returns each schedule's timing, the workflow run it starts, its
+// The get_schedules tool, which returns each schedule's timing, the workflow it starts, its
 // policies and state, and what it has done and will do.
 
 package server
@@ -133,12 +133,6 @@ func getSchedulesInputSchema() *jsonschema.Schema {
 	schema := schemaFor[getSchedulesInput]("get_schedules", "input", nil)
 	ids := schema.Properties["schedule_ids"]
 	boundList(ids, ids.Items)
-	return schema
-}
-
-func getSchedulesOutputSchema() *jsonschema.Schema {
-	schema := schemaFor[envelope[[]scheduleEntry]]("get_schedules", "output", nil)
-	schema.Properties["result"].Items.Properties["schedule"].Properties["info"].Properties["running_workflows"].MaxItems = new(maxListItems)
 	return schema
 }
 
@@ -305,8 +299,9 @@ func actionResults(actions []*schedulepb.ScheduleActionResult) []scheduleActionR
 	return out
 }
 
-// resolveRunning replaces each Running status in actions with the status of the latest run of its workflow, read from
-// one Visibility list of their workflows' runs that leaves out those that continued as new, since each has a later run.
+// resolveRunning replaces each Running status in actions with the status of the latest run of its workflow, or
+// Unspecified if Visibility has no run of it, read from one Visibility list of their workflows' runs that leaves out
+// those that continued as new, since each has a later run.
 func resolveRunning(ctx context.Context, t *config.Target, svc workflowservice.WorkflowServiceClient, actions []*scheduleActionResult) error {
 	running := enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING.String()
 	actions = slices.DeleteFunc(slices.Clone(actions), func(a *scheduleActionResult) bool { return a.StartWorkflowStatus != running })
@@ -338,9 +333,7 @@ func resolveRunning(ctx context.Context, t *config.Target, svc workflowservice.W
 		}
 	}
 	for _, a := range actions {
-		if e := latest[a.StartWorkflowResult.WorkflowID]; e != nil {
-			a.StartWorkflowStatus = e.GetStatus().String()
-		}
+		a.StartWorkflowStatus = latest[a.StartWorkflowResult.WorkflowID].GetStatus().String()
 	}
 	return nil
 }

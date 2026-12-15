@@ -18,7 +18,7 @@ import (
 
 type searchSchedulesInput struct {
 	Target       string `json:"target" jsonschema:"the name or an alias of a target"`
-	Query        string `json:"query,omitempty" jsonschema:"a Visibility query on ScheduleId, TemporalSchedulePaused or the schedule's own custom search attributes, such as TemporalSchedulePaused = true; omit it for every schedule"`
+	Query        string `json:"query,omitempty" jsonschema:"a Visibility query, such as ScheduleId = 'nightly' AND TemporalSchedulePaused = true; omit it for every schedule"`
 	PageSize     int    `json:"page_size,omitempty" jsonschema:"the most schedules to return"`
 	Continuation string `json:"continuation,omitempty" jsonschema:"the continuation from the next_call of the previous page"`
 }

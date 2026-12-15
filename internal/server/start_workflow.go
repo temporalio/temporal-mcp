@@ -90,12 +90,7 @@ func startWorkflow(cfg *config.Config, clients *temporal.Clients, payloads *payl
 			}
 			return nil, none, &toolError{Code: "not_found", Message: fmt.Sprintf("workflow type %q is not one you can start on target %s, so no run was started; list_startable_workflows lists the ones you can", in.WorkflowType, t.Name)}
 		}
-		// The MCP SDK decodes arguments through float64, which rounds integers above 2^53, so input comes from the raw arguments.
-		var args struct {
-			Input []json.RawMessage `json:"input"`
-		}
-		_ = json.Unmarshal(req.Params.Arguments, &args)
-		input, err := payloads.Encode(ctx, t.Name, args.Input)
+		input, err := encodeInput(ctx, req, payloads, t)
 		if err != nil {
 			return nil, none, &toolError{Code: "encode_failed", Message: "input was not encoded, so no run was started: " + err.Error(), cause: err}
 		}
@@ -119,4 +114,13 @@ func startWorkflow(cfg *config.Config, clients *temporal.Clients, payloads *payl
 		}
 		return nil, envelope[startWorkflowResult]{Target: &t.Name, Result: startWorkflowResult{WorkflowID: in.WorkflowID, RunID: resp.GetRunId(), Started: resp.GetStarted()}, Complete: true}, nil
 	}
+}
+
+func encodeInput(ctx context.Context, req *mcp.CallToolRequest, payloads *payload.Renderer, t *config.Target) ([]*commonpb.Payload, error) {
+	// The MCP SDK decodes arguments through float64, which rounds integers above 2^53, so input comes from the raw arguments.
+	var args struct {
+		Input []json.RawMessage `json:"input"`
+	}
+	_ = json.Unmarshal(req.Params.Arguments, &args)
+	return payloads.Encode(ctx, t.Name, args.Input)
 }

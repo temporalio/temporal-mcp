@@ -465,6 +465,9 @@ func continueOnce(ctx workflow.Context, continued bool) (bool, error) {
 }
 
 func waitForSignal(ctx workflow.Context) error {
+	if err := workflow.SetQueryHandler(ctx, "greeting", func(greeting, name string) (string, error) { return greeting + ", " + name, nil }); err != nil {
+		return err
+	}
 	workflow.GetSignalChannel(ctx, "release").Receive(ctx, nil)
 	return nil
 }
@@ -648,6 +651,7 @@ func TestToolsOnDevServer(t *testing.T) {
 		"--dynamic-config-value", "frontend.historyMaxPageSize=5",
 		// Without this, the server can hand a workflow task to a long poll that a stopped worker has already abandoned.
 		"--dynamic-config-value", "frontend.enableCancelWorkerPollsOnShutdown=true",
+		"--dynamic-config-value", "frontend.WorkflowPauseEnabled=true",
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -2613,6 +2617,54 @@ func TestToolsOnDevServer(t *testing.T) {
 		}
 	})
 
+	t.Run("query_workflow", func(t *testing.T) {
+		greet := map[string]any{"target": "dev", "workflow_id": "order-child", "run_id": child.GetRunId(), "query_type": "greeting", "input": []any{"hello", "Ada"}}
+		if got, want := callTool(t, "query_workflow", greet), map[string]any{"target": "dev", "result": []any{decoded("hello, Ada")}, "complete": true, "next_call": nil}; !reflect.DeepEqual(got, want) {
+			t.Errorf("greeting on dev = %#v, want %#v", got, want)
+		}
+		greet["target"] = "dev-omit"
+		omitted := map[string]any{"handling": "omitted", "reason": "payload_handling", "encoding": "binary/zlib", "size_bytes": float64(len(encode(t, "hello, Ada").GetData()))}
+		if got := callTool(t, "query_workflow", greet)["result"]; !reflect.DeepEqual(got, []any{omitted}) {
+			t.Errorf("greeting on dev-omit: result = %#v, want %#v", got, []any{omitted})
+		}
+		trace, _ := callTool(t, "query_workflow", map[string]any{"target": "dev", "workflow_id": "order-child", "query_type": "__stack_trace"})["result"].([]any)
+		if len(trace) != 1 || !strings.HasPrefix(fmt.Sprint(trace[0].(map[string]any)["value"]), "coroutine root [blocked on release.Receive]:\n") {
+			t.Errorf("__stack_trace result = %#v, want waitForSignal blocked on release", trace)
+		}
+
+		start("query-paused", nil, waitForSignal)
+		if _, err := c.WorkflowService().PauseWorkflowExecution(ctx, &workflowservice.PauseWorkflowExecutionRequest{Namespace: "default", WorkflowId: "query-paused", RequestId: "query-paused"}); err != nil {
+			t.Fatal(err)
+		}
+		// A deadline shorter than callTimeout ends the wait for a worker sooner.
+		shortDeadline := connect(t, configPath, t.Output(), func(s *toolServer) {
+			s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+					ctx, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					return next(ctx, method, req)
+				}
+			})
+		})
+		for _, tt := range []struct {
+			session               *mcp.ClientSession
+			workflowID, queryType string
+			want                  map[string]any
+		}{
+			{session, "order-child", "no_such_query", map[string]any{"code": "invalid_argument", "message": "unknown queryType no_such_query. KnownQueryTypes=[__stack_trace __open_sessions __temporal_workflow_metadata greeting]", "retryable": false}},
+			{session, "query-paused", "__stack_trace", map[string]any{"code": "failed_precondition", "message": "the Temporal server rejected the query because the workflow run's status is Paused", "retryable": false}},
+			{shortDeadline, "order-unpolled", "__stack_trace", map[string]any{"code": "timeout", "message": "timed out waiting for the Temporal server", "retryable": true}},
+		} {
+			res, err := tt.session.CallTool(ctx, &mcp.CallToolParams{Name: "query_workflow", Arguments: map[string]any{"target": "dev", "workflow_id": tt.workflowID, "query_type": tt.queryType}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := errorContent(t, res); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("%s on %s: error = %#v, want %#v", tt.queryType, tt.workflowID, got, tt.want)
+			}
+		}
+	})
+
 	t.Run("list_startable_workflows", func(t *testing.T) {
 		if got, want := callTool(t, "list_startable_workflows", map[string]any{"target": "dev-omit"}), map[string]any{
 			"target": "dev-omit",
@@ -2798,7 +2850,7 @@ func TestToolsOnDevServer(t *testing.T) {
 		workflow := func(target, workflowType string) any {
 			return map[string]any{"type": workflowType, "task_queue": taskQueue(target, workflowType), "description": nil, "input_schema": nil}
 		}
-		readTools := []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "search_workflows"}
+		readTools := []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_workflows"}
 		tests := []struct {
 			groups  []any
 			tools   []string

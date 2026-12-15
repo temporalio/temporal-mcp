@@ -172,6 +172,14 @@ func addTools(s *toolServer) []string {
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[getWorkflowHistorySummaryInput, envelope[historySummary]] {
 		return getWorkflowHistorySummary(sn.cfg, sn.clients, sn.payloads)
 	})), addTool(s, &mcp.Tool{
+		Name:        "query_workflow",
+		Description: "Run the query handler query_type on a workflow run, the run its run_id names or the workflow's latest run if run_id is omitted, and return what the handler returns. input, an array of JSON values, gives the query's arguments in order. Any query handler the workflow defines can be queried, and the SDKs build in two: __stack_trace, where the workflow's code is blocked right now, and __temporal_workflow_metadata, the workflow's query, signal and update handlers with their descriptions. A query whose handler fails, or that the worker rejects, such as for an unknown query_type or arguments the handler does not accept, returns error invalid_argument with the worker's message. A worker must be running to answer, so error timeout usually means no worker polls the workflow's task queue, which get_task_queues shows. Error failed_precondition means the Temporal server did not pass the query to a worker, and its message says why, such as that no worker polled the task queue recently, the workflow task keeps failing or the run is paused.",
+		Annotations: readOnlyAnnotations,
+	}, []string{
+		workflowservice.WorkflowService_QueryWorkflow_FullMethodName,
+	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[queryWorkflowInput, envelope[[]*payload.Field]] {
+		return queryWorkflow(sn.cfg, sn.clients, sn.payloads)
+	})), addTool(s, &mcp.Tool{
 		Name:         "get_task_queues",
 		Description:  fmt.Sprintf("Get the pollers and backlog of up to %d task queues, with a section in each for every task queue type asked for: up to %d of the type's pollers, most recently polled first, and poller_count, the number of pollers (complete is false when any section's list of pollers is cut); the approximate backlog count and the age of its oldest task; and the tasks added and dispatched per second, averaged over about the last 30 seconds. These stats are null if the Temporal server does not report them. A task queue that no worker polls and no task was added to gets sections with no pollers and no backlog, not an error. result has an entry for each name in task_queues, in the order given. A name that the Temporal server rejects as invalid, such as one that is too long, gets an error in its entry and no sections, while the other entries are unaffected. Any other error reading a task queue fails the whole call, and its message starts with the task queue's path, such as task_queues[3].", maxListItems, maxPollers),
 		Annotations:  readOnlyAnnotations,

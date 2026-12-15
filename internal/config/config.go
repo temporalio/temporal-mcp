@@ -239,8 +239,9 @@ type TargetSettings struct {
 	// PayloadOmit, PayloadPassthrough or PayloadDecode. Empty means PayloadOmit.
 	PayloadHandling string `yaml:"payload_handling"`
 	// Codec is the name of the target's codec server in Config.Codecs, which
-	// encodes start_workflow's input and, when PayloadHandling is PayloadDecode,
-	// decodes the target's payloads. It is required with PayloadDecode.
+	// encodes the input of start_workflow and query_workflow and, when
+	// PayloadHandling is PayloadDecode, decodes the target's payloads. It is
+	// required with PayloadDecode.
 	Codec string `yaml:"codec"`
 	// PayloadRedactionServer, when set, is the URL of a server that redacts the
 	// payloads tool responses show, taking and returning them as a codec server's

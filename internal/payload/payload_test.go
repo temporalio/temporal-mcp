@@ -106,7 +106,7 @@ func TestRenderDecodes(t *testing.T) {
 			`{"handling":"decoded","value":null},` +
 			`{"handling":"decoded","value":{"seconds":"5"}},` +
 			`{"handling":"decoded","encoding":"binary/plain","data":"cmF3"},` +
-			`{"handling":"omitted","encoding":"binary/encrypted","size_bytes":1,"reason":"decode_failed","error":"the codec server decoded the payload to encoding json/plain, but its data is not valid UTF-8 JSON"}]`
+			`{"handling":"omitted","encoding":"binary/encrypted","size_bytes":1,"reason":"decode_failed","error":"the codec server returned the payload with encoding json/plain, but its data is not valid UTF-8 JSON"}]`
 		if got != want {
 			t.Errorf("fields = %s\nwant %s", got, want)
 		}
@@ -127,7 +127,7 @@ func TestRenderDecodes(t *testing.T) {
 			t.Errorf("sent payloads %v, want %v", req.payloads, sent)
 		}
 	}
-	if !strings.Contains(logs.String(), "the codec server decoded the payload to encoding json/plain, but its data is not valid UTF-8 JSON") {
+	if !strings.Contains(logs.String(), "the codec server returned the payload with encoding json/plain, but its data is not valid UTF-8 JSON") {
 		t.Errorf("log %q does not give the cause of the payload that is not JSON", logs.String())
 	}
 
@@ -190,6 +190,88 @@ func TestRenderOmits(t *testing.T) {
 	}
 }
 
+func TestRenderRedacts(t *testing.T) {
+	// The codec server decodes each payload by wrapping its data in {"decoded": ...}, so that what the redaction server receives shows whether it got decoded or stored data.
+	codecServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in commonpb.Payloads
+		body, _ := io.ReadAll(r.Body)
+		if err := protojson.Unmarshal(body, &in); err != nil {
+			t.Errorf("request body %s is not proto JSON payloads: %v", body, err)
+		}
+		for _, p := range in.Payloads {
+			p.Data = []byte(`{"decoded":` + string(p.Data) + `}`)
+		}
+		b, _ := protojson.Marshal(&in)
+		w.Write(b)
+	}))
+	t.Cleanup(codecServer.Close)
+	var mu sync.Mutex
+	var requests []string
+	// The redaction server redacts each payload to "redacted", except one whose data holds "cut" to JSON that is not valid.
+	redactionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in commonpb.Payloads
+		body, _ := io.ReadAll(r.Body)
+		if err := protojson.Unmarshal(body, &in); err != nil {
+			t.Errorf("request body %s is not proto JSON payloads: %v", body, err)
+		}
+		var sent []string
+		out := &commonpb.Payloads{}
+		for _, p := range in.Payloads {
+			sent = append(sent, string(p.Data))
+			data := `"redacted"`
+			if strings.Contains(string(p.Data), `"cut"`) {
+				data = `{"truncated":`
+			}
+			out.Payloads = append(out.Payloads, payload("json/plain", data))
+		}
+		mu.Lock()
+		requests = append(requests, strings.Join([]string{r.Method, r.URL.Path, r.Header.Get("X-Namespace"), strings.Join(sent, "|")}, " "))
+		mu.Unlock()
+		b, _ := protojson.Marshal(out)
+		w.Write(b)
+	}))
+	t.Cleanup(redactionServer.Close)
+	r, err := NewRenderer(&config.Config{
+		Codecs: map[string]config.Codec{"c": {Endpoint: codecServer.URL}},
+		Targets: []config.Target{
+			{Name: "passthrough", Namespace: "payments.abc12", TargetSettings: config.TargetSettings{PayloadHandling: config.PayloadPassthrough, PayloadRedactionServer: redactionServer.URL + "/redact"}},
+			{Name: "decode", Namespace: "payments.abc12", TargetSettings: config.TargetSettings{PayloadHandling: config.PayloadDecode, Codec: "c", PayloadRedactionServer: redactionServer.URL + "/redact"}},
+		},
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct{ target, want, request string }{
+		{
+			target: "passthrough",
+			want: `[{"handling":"passthrough","value":"redacted"},` +
+				`{"handling":"passthrough","value":"redacted"},` +
+				`{"handling":"passthrough","encoding":"json/plain","data":"eyJ0cnVuY2F0ZWQiOg=="}]`,
+			request: `POST /redact payments.abc12 {"card":"4242"}|{"truncated":|"cut"`,
+		},
+		{
+			target: "decode",
+			want: `[{"handling":"decoded","value":"redacted"},` +
+				`{"handling":"omitted","encoding":"json/plain","size_bytes":13,"reason":"decode_failed","error":"the codec server returned the payload with encoding json/plain, but its data is not valid UTF-8 JSON"},` +
+				`{"handling":"omitted","encoding":"json/plain","size_bytes":5,"reason":"redaction_failed","error":"the redaction server returned the payload with encoding json/plain, but its data is not valid UTF-8 JSON"}]`,
+			request: `POST /redact payments.abc12 {"decoded":{"card":"4242"}}|{"decoded":"cut"}`,
+		},
+	}
+	for _, tt := range tests {
+		got, err := render(t, t.Context(), r.Batch(tt.target), payload("json/plain", `{"card":"4242"}`), payload("json/plain", `{"truncated":`), payload("json/plain", `"cut"`))
+		if got != tt.want || err != nil {
+			t.Errorf("%s: fields = %s, err %v\nwant %s and no error", tt.target, got, err, tt.want)
+		}
+		mu.Lock()
+		if len(requests) != 1 || requests[0] != tt.request {
+			t.Errorf("%s: redaction requests = %q, want one: %q", tt.target, requests, tt.request)
+		}
+		requests = nil
+		mu.Unlock()
+	}
+}
+
 func TestRenderJSONUTF8(t *testing.T) {
 	// The codec returns the payloads unchanged, including their original bytes.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -231,7 +313,7 @@ func TestRenderJSONUTF8(t *testing.T) {
 					if tt.base64 != "" {
 						want = `[{"handling":"passthrough","encoding":"` + encoding + `","data":"` + tt.base64 + `"}]`
 						if handling == "decode" {
-							want = fmt.Sprintf(`[{"handling":"omitted","encoding":%[1]q,"size_bytes":%[2]d,"reason":"decode_failed","error":"the codec server decoded the payload to encoding %[1]s, but its data is not valid UTF-8 JSON"}]`, encoding, len(tt.data))
+							want = fmt.Sprintf(`[{"handling":"omitted","encoding":%[1]q,"size_bytes":%[2]d,"reason":"decode_failed","error":"the codec server returned the payload with encoding %[1]s, but its data is not valid UTF-8 JSON"}]`, encoding, len(tt.data))
 						}
 					}
 					if got != want {

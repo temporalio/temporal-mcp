@@ -247,8 +247,9 @@ namespaces:
     aliases: [orders]
     codec: orders
     payload_handling: passthrough
+    payload_redaction_server: %[1]s/redact
     workflows: [{type: OrderBackfillWorkflow, task_queue: orders}]
-    address: %s
+    address: %[3]s
 `, codecServer.URL, keyPath, local), "")
 	if err != nil {
 		t.Fatal(err)
@@ -478,8 +479,8 @@ namespaces:
 		t.Errorf("once flaky.acct1 is up: targets = %q, error %v; want it too, and no error", targets, listErr)
 	}
 	cloudCalls()
-	if st := stages(call("alice", "check_connection", map[string]any{"target": "orders"})); len(st) != 3 || st[2].Status == "skipped" || codecRequests.Load() == 0 {
-		t.Errorf("check_connection on orders = %+v with %d codec requests, want a codec stage that ran and a request to the codec server", st, codecRequests.Load())
+	if st := stages(call("alice", "check_connection", map[string]any{"target": "orders"})); len(st) != 4 || st[2].Status != "ok" || st[3].Status != "ok" {
+		t.Errorf("check_connection on orders = %+v, want codec and redaction stages that succeeded", st)
 	}
 
 	// erin may list every namespace but read none.
@@ -502,10 +503,11 @@ namespaces:
 		t.Errorf("%d Cloud Ops calls for erin, want 5: the failed one, then every page", got)
 	}
 	codecBefore := codecRequests.Load()
-	// A namespace without a codec gets the same codec stage, so the stage does not reveal whether the namespace has one.
+	// A namespace without a codec or redaction server gets the same stages, so they do not reveal whether the namespace has one.
 	for _, target := range []string{"orders.acct1", "payments.acct1"} {
-		if st := stages(call("erin", "check_connection", map[string]any{"target": target})); len(st) != 3 || st[1].Status != "failed" || st[2].Status != "skipped" || reason(st[2]) != "not run because the namespace stage did not succeed" {
-			t.Errorf("check_connection on %s, which the caller may not read = %+v, want a failed namespace stage and a skipped codec stage", target, st)
+		const notRun = "not run because the namespace stage did not succeed"
+		if st := stages(call("erin", "check_connection", map[string]any{"target": target})); len(st) != 4 || st[1].Status != "failed" || st[2].Status != "skipped" || reason(st[2]) != notRun || st[3].Status != "skipped" || reason(st[3]) != notRun {
+			t.Errorf("check_connection on %s, which the caller may not read = %+v, want a failed namespace stage and skipped codec and redaction stages", target, st)
 		}
 	}
 	for _, workflowType := range []string{"OrderBackfillWorkflow", "UnknownWorkflow"} {

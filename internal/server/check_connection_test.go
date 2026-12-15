@@ -108,7 +108,8 @@ func TestCheckConnectionFailureReasons(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv.URL
 	}
-	codecs := map[string]config.Codec{"decode-only": {Endpoint: onlyPath("/decode")}, "encode-only": {Endpoint: onlyPath("/encode")}}
+	decodeOnly := onlyPath("/decode")
+	codecs := map[string]config.Codec{"decode-only": {Endpoint: decodeOnly}, "encode-only": {Endpoint: onlyPath("/encode")}}
 
 	t.Setenv("TEMPORAL_MCP_TEST_API_KEY", "key")
 	tests := []struct {
@@ -118,6 +119,7 @@ func TestCheckConnectionFailureReasons(t *testing.T) {
 		wantNamespacePrefix   string
 		wantNamespaceContains string
 		wantCodec             string
+		wantRedaction         string
 	}{
 		{
 			name:       "TLS handshake fails",
@@ -153,6 +155,15 @@ func TestCheckConnectionFailureReasons(t *testing.T) {
 			name:      "codec server that only encodes, for a target that decodes",
 			target:    config.Target{Address: reachable.Addr().String(), PayloadHandling: config.PayloadDecode, Codec: "encode-only"},
 			wantCodec: "/decode: the codec server responded HTTP 404 Not Found",
+		},
+		{
+			name:   "redaction server that answers at its URL",
+			target: config.Target{Address: reachable.Addr().String(), PayloadHandling: config.PayloadPassthrough, PayloadRedactionServer: decodeOnly + "/decode"},
+		},
+		{
+			name:          "redaction server that does not answer at its URL",
+			target:        config.Target{Address: reachable.Addr().String(), PayloadHandling: config.PayloadPassthrough, PayloadRedactionServer: decodeOnly},
+			wantRedaction: "the redaction server responded HTTP 404 Not Found",
 		},
 	}
 	for _, tt := range tests {
@@ -191,6 +202,9 @@ func TestCheckConnectionFailureReasons(t *testing.T) {
 
 			if codec := env.Result.Stages[2]; tt.target.Codec != "" && reason(codec) != tt.wantCodec {
 				t.Errorf("codec stage = %s %q, want reason %q", codec.Status, reason(codec), tt.wantCodec)
+			}
+			if redaction := env.Result.Stages[3]; tt.target.PayloadRedactionServer != "" && (reason(redaction) != tt.wantRedaction || redaction.Status == "skipped") {
+				t.Errorf("redaction stage = %s %q, want reason %q", redaction.Status, reason(redaction), tt.wantRedaction)
 			}
 
 			out, err := json.Marshal(env)

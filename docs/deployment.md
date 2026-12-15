@@ -95,7 +95,10 @@ These are independent trust relationships:
    stores them, `decode` with a codec server to return codec-encrypted payloads,
    or `omit` when payload contents should not be returned. A target whose
    payloads are encrypted needs a codec server even without `decode`, or the
-   input of runs that agents start is stored unencrypted.
+   input of runs that agents start is stored unencrypted. To redact payloads
+   before agents see them, also set
+   [`payload_redaction_server`](config.md#payloads-and-codecs) with
+   `passthrough` or `decode`.
 6. **Create the config and start the server.** The
    [centrally hosted OIDC and mTLS
    example](../examples/http-oidc-mtls-config.yaml) shows the complete YAML.
@@ -236,4 +239,4 @@ require a restart to change.
 - `check_connection` succeeds for every target a user is allowed to see or, with
   token exchange, has Temporal permissions on.
 - Audit records identify the token issuer, subject, tool, target, and outcome.
-- Payloads are omitted, passed through, or decoded as intended.
+- Payloads are omitted, passed through, decoded, or redacted as intended.

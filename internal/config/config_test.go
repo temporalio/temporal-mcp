@@ -91,7 +91,7 @@ var (
 
 func TestParseValid(t *testing.T) {
 	cfg, err := Parse([]byte(validSettings+validTargets+`
-  - {name: staging, description: Staging., address: "staging:7233", tls_server_name: staging.example.com, namespace: staging, tls: {cert_file: staging.crt, key_file: staging.key}, payload_handling: decode, codec: payments}
+  - {name: staging, description: Staging., address: "staging:7233", tls_server_name: staging.example.com, namespace: staging, tls: {cert_file: staging.crt, key_file: staging.key}, payload_handling: decode, codec: payments, payload_redaction_server: https://redact.example.com/v1/redact}
   - {name: dev, description: Dev., address: "dev:7233", tls_server_name: dev.example.com, namespace: dev, api_key: {file: dev.key}, codec: payments}
   - name: orders
     description: Orders.
@@ -116,7 +116,7 @@ func TestParseValid(t *testing.T) {
 			TLSServerName:  "staging.example.com",
 			Namespace:      "staging",
 			TLS:            &Certificate{CertFile: "testdata/staging.crt", KeyFile: "testdata/staging.key"},
-			TargetSettings: TargetSettings{PayloadHandling: PayloadDecode, Codec: "payments"},
+			TargetSettings: TargetSettings{PayloadHandling: PayloadDecode, Codec: "payments", PayloadRedactionServer: "https://redact.example.com/v1/redact"},
 		}, {
 			Name:           "dev",
 			Description:    "Dev.",
@@ -648,16 +648,29 @@ func TestParseInvalid(t *testing.T) {
 			want: []string{"cannot unmarshal !!str `secret` into config.Secret"},
 		},
 		{
+			name: "payload redaction server with no value",
+			yaml: "listen: 127.0.0.1:8080\ntargets:\n  - name: a\n    description: x\n    address: a:7233\n    namespace: a\n    payload_handling: passthrough\n    payload_redaction_server:\n" +
+				"  - {name: b, description: x, address: b:7233, namespace: b, payload_handling: passthrough, payload_redaction_server: \"\"}\n" +
+				"  - {name: c, description: x, address: c:7233, namespace: c, payload_handling: passthrough, payload_redaction_server: null}\n",
+			want: []string{"targets[0]: payload_redaction_server is empty", "targets[1]: payload_redaction_server is empty", "targets[2]: payload_redaction_server is empty"},
+		},
+		{
 			name: "bad payload handling",
 			yaml: "listen: 127.0.0.1:8080\ntargets:\n" +
 				"  - {name: a, description: x, address: a:7233, namespace: a, payload_handling: Decode}\n" +
 				"  - {name: b, description: x, address: b:7233, namespace: b, payload_handling: decode}\n" +
 				"  - {name: c, description: x, address: c:7233, namespace: c, payload_handling: decode, codec: missing}\n" +
+				"  - {name: d, description: x, address: d:7233, namespace: d, payload_redaction_server: https://redact.example.com}\n" +
+				"  - {name: e, description: x, address: e:7233, namespace: e, payload_handling: omit, payload_redaction_server: https://redact.example.com}\n" +
+				"  - {name: f, description: x, address: f:7233, namespace: f, payload_handling: passthrough, payload_redaction_server: http://redact.example.com}\n" +
 				"codecs:\n  c: {endpoint: https://codec.example.com}\n",
 			want: []string{
 				`targets[0]: payload_handling: "Decode" is not one of omit, passthrough or decode`,
 				"targets[1]: codec is required with payload_handling decode",
 				`targets[2]: codec "missing" is not one of codecs`,
+				"targets[3]: payload_redaction_server requires payload_handling passthrough or decode",
+				"targets[4]: payload_redaction_server requires payload_handling passthrough or decode",
+				`targets[5]: payload_redaction_server: "http://redact.example.com" must be an https URL (http only for a loopback host) with a host and no user info, query or fragment`,
 			},
 		},
 		{
@@ -972,6 +985,7 @@ token_exchange:
 namespaces:
   aa.acct: {aliases: [BB.ACCT, "ſtore.acct1", Store.acct1, "\u212Aey.acct1"], address: vpce.example.com}
   bb.acct: {codec: missing}
+  cc.acct: {payload_handling: passthrough, payload_redaction_server: }
   payments-prod: {}
 `,
 			want: []string{
@@ -982,6 +996,7 @@ namespaces:
 				`namespaces: "aa.acct": alias "Store.acct1" has the form of a namespace ID when case is ignored`,
 				"namespaces: \"aa.acct\": alias \"\u212Aey.acct1\" has the form of a namespace ID when case is ignored",
 				`namespaces: "bb.acct": codec "missing" is not one of codecs`,
+				`namespaces: "cc.acct": payload_redaction_server is empty`,
 				`namespaces: "payments-prod": not a namespace ID`,
 			},
 		},

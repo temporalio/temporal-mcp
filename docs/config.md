@@ -20,6 +20,7 @@ targets:
         key_file: <filename> ]
     [ payload_handling: <string> | default = omit ]
     [ codec: <string> ]
+    [ payload_redaction_server: <url> ]
     [ workflows:
         - type: <string>
           task_queue: <string>
@@ -94,6 +95,7 @@ Required, with at least one target. Each target is a Temporal namespace that age
   - `key_file` (filename, required): The certificate's PEM private key.
 - `payload_handling` (string, default `omit`): How tool responses show the target's payloads, one of `omit`, `passthrough` or `decode`, described under [Payloads and `codecs`](#payloads-and-codecs).
 - `codec` (string, required with `payload_handling: decode`): The name of the target's codec server in `codecs`. The server also uses it to encode the input of the workflows that agents start, whatever the `payload_handling` is. So a target whose payloads are encrypted needs a `codec` even without `decode`. Otherwise, that workflow input is stored unencrypted.
+- `payload_redaction_server` (url, optional): The URL of a server that redacts the target's payloads before agents see them, described under [Payloads and `codecs`](#payloads-and-codecs). It isn't allowed with `payload_handling: omit`.
 - `workflows` (list, optional): The workflows that agents may start on the target with `start_workflow`. `start_workflow` can't start any others. Agents can start them only with [`allow_writes: true`](#allow_writes). With `authorization`, they can start only the ones their profiles give.
   - `type` (string, required): The workflow type, such as `OrderBackfillWorkflow`. Each type must be unique within the target.
   - `task_queue` (string, required): The task queue the workflow's runs start on.
@@ -129,7 +131,13 @@ A codec server is the HTTP service that encodes and decodes payloads for the Tem
   - `name` (string, required): The header's name on the tool call's request.
   - `send_as` (string, default `name`): The header's name on requests to the codec server.
 
-Agents can check the connection to a target's codec server with `check_connection`.
+To redact payloads before agents see them, set the target's `payload_redaction_server` to the URL of a redaction server that you run. It works with `passthrough` and `decode`. For each tool call, the server sends the redaction server every payload the response shows, in one request, and shows the copies it returns instead. With `passthrough`, it sends the payloads as Temporal stores them. With `decode`, it sends the decoded payloads and leaves out any that failed to decode. The redaction server gets only the payloads that `omit` would leave out, so it doesn't redact termination reasons, search attribute values, or failure messages and stack traces that the SDK didn't encode.
+
+The redaction server takes and returns payloads the same way a codec server's `/decode` does. The server sends a `POST` to the URL exactly as you set it, with the target's `namespace` in the `X-Namespace` header, and the redaction server must return the same number of payloads in the same order. The URL needs to be `https` unless the redaction server runs on `localhost` or a loopback IP address. The server also doesn't follow redirects, so use the redaction server's final URL. The redaction server's certificate must chain to a [trusted CA](#trusted-cas).
+
+If the request to the redaction server fails, those payloads are left out just like with `omit`, and the server logs why. With `decode`, any payload that the redaction server returns as invalid JSON is left out too. Agents still get the rest of the response.
+
+Agents can check the connection to a target's codec server and redaction server with `check_connection`.
 
 ## `listen` and `listen_tls`
 
@@ -221,7 +229,7 @@ The server picks up a config file that an editor replaces, as well as Kubernetes
 
 ## Trusted CAs
 
-Everything the server connects to over TLS needs a certificate that chains to a CA (certificate authority) the machine trusts. This includes targets, codec servers, Temporal Cloud and your identity provider. To trust a private CA, such as one that signs a self-hosted Temporal server's certificate, set the `SSL_CERT_FILE` or `SSL_CERT_DIR` environment variable. Either one can replace the machine's trusted CAs, so include the public CAs too. If the path you set doesn't exist, the server can end up trusting no CA, with no error at startup. On macOS, you can instead add the CA to the keychain and mark it trusted, which keeps the public CAs. This works only as long as neither variable is set.
+Everything the server connects to over TLS needs a certificate that chains to a CA (certificate authority) the machine trusts. This includes targets, codec servers, redaction servers, Temporal Cloud and your identity provider. To trust a private CA, such as one that signs a self-hosted Temporal server's certificate, set the `SSL_CERT_FILE` or `SSL_CERT_DIR` environment variable. Either one can replace the machine's trusted CAs, so include the public CAs too. If the path you set doesn't exist, the server can end up trusting no CA, with no error at startup. On macOS, you can instead add the CA to the keychain and mark it trusted, which keeps the public CAs. This works only as long as neither variable is set.
 
 ## Types
 

@@ -2,12 +2,14 @@
 // of workflow input. Payloads are Temporal's customer application data, such as
 // workflow inputs and results, memos, heartbeat details and failure details. Each
 // target's payload_handling says how a response shows them: omitted, passed through
-// as stored, or decoded by the target's codec server.
+// as stored, or decoded by the target's codec server. A target's redaction server,
+// if it has one, redacts the payloads a response shows.
 //
 // A tool adds each payload of a response to a Batch, which returns the Field that
 // stands for the payload in the response. It then renders all of the response's
 // payloads at once, joining them into one Batch with Append if it added them to
-// several, so that every Field is filled in with at most one codec request.
+// several, so that every Field is filled in with at most one request to each of the
+// codec and redaction servers.
 package payload
 
 import (
@@ -17,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -31,10 +34,10 @@ type Field struct {
 	Handling  string  `json:"handling" jsonschema:"decoded, passthrough or omitted"`
 	Value     any     `json:"value,omitempty" jsonschema:"with handling decoded or passthrough, the payload as JSON; absent if the payload is not JSON, and then encoding and data hold it"`
 	Encoding  *string `json:"encoding,omitempty" jsonschema:"with handling omitted, or decoded or passthrough and no value: the payload's encoding, such as json/plain, binary/protobuf or binary/encrypted; an omitted payload's encoding is as stored, so json/plain or json/protobuf means passthrough would show it as JSON"`
-	Data      *string `json:"data,omitempty" jsonschema:"with handling decoded or passthrough and no value: the payload's bytes in base64; passthrough bytes are as stored, so may be encrypted or compressed"`
+	Data      *string `json:"data,omitempty" jsonschema:"with handling decoded or passthrough and no value: the payload's bytes in base64; passthrough bytes may be encrypted or compressed"`
 	SizeBytes *int    `json:"size_bytes,omitempty" jsonschema:"with handling omitted: the size in bytes of the payload's data as stored, not counting its metadata"`
-	Reason    string  `json:"reason,omitempty" jsonschema:"with handling omitted, why: payload_handling if this target leaves payloads out of responses, or decode_failed if the payload was not decoded"`
-	Error     string  `json:"error,omitempty" jsonschema:"with reason decode_failed: why the payload was not decoded, such as that the codec server could not be reached or responded with an HTTP error"`
+	Reason    string  `json:"reason,omitempty" jsonschema:"with handling omitted, why: payload_handling if this target leaves payloads out of responses, decode_failed if the payload was not decoded, or redaction_failed if it was not redacted"`
+	Error     string  `json:"error,omitempty" jsonschema:"with reason decode_failed or redaction_failed: why the payload was not decoded or redacted, such as that the codec or redaction server could not be reached or responded with an HTTP error"`
 }
 
 // Renderer renders the payloads of each target's tool responses and encodes start_workflow's input.
@@ -44,13 +47,14 @@ type Renderer struct {
 }
 
 type target struct {
-	name     string
-	handling string
-	codec    *codec // set when the target names a codec
+	name      string
+	handling  string
+	codec     *codec // set when the target names a codec
+	redaction *codec // set when the target has a redaction server
 }
 
 // NewRenderer returns the Renderer for cfg's targets. logger gets the cause of
-// each failed codec request.
+// each failed request to a codec or redaction server.
 func NewRenderer(cfg *config.Config, logger *slog.Logger) (*Renderer, error) {
 	authorization := map[string]func() (string, error){}
 	for name, c := range cfg.Codecs {
@@ -63,11 +67,15 @@ func NewRenderer(cfg *config.Config, logger *slog.Logger) (*Renderer, error) {
 		rt := &target{name: t.Name, handling: t.PayloadHandling}
 		if t.Codec != "" {
 			rt.codec = &codec{
+				kind:               "codec",
 				endpoint:           strings.ReplaceAll(cfg.Codecs[t.Codec].Endpoint, "{namespace}", t.Namespace),
 				namespace:          t.Namespace,
 				authorization:      authorization[t.Codec],
 				passthroughHeaders: cfg.Codecs[t.Codec].PassthroughHeaders,
 			}
+		}
+		if t.PayloadRedactionServer != "" {
+			rt.redaction = &codec{kind: "redaction", endpoint: t.PayloadRedactionServer, namespace: t.Namespace}
 		}
 		r.targets[t.Name] = rt
 	}
@@ -91,6 +99,17 @@ func (r *Renderer) CheckCodec(ctx context.Context, target string) string {
 			r.logger.ErrorContext(ctx, "codec check failed", "target", target, "path", path, "error", err.Error())
 			return path + ": " + err.reason
 		}
+	}
+	return ""
+}
+
+// CheckRedaction sends a request with no payloads to the named target's redaction
+// server, which the target must have, and returns why it failed, worded for agents,
+// or "" if it succeeded. The cause of a failure goes to the log.
+func (r *Renderer) CheckRedaction(ctx context.Context, target string) string {
+	if _, err := r.targets[target].redaction.send(ctx, "", nil); err != nil {
+		r.logger.ErrorContext(ctx, "redaction check failed", "target", target, "error", err.Error())
+		return err.reason
 	}
 	return ""
 }
@@ -164,58 +183,80 @@ func (b *Batch) Append(o *Batch) {
 }
 
 // Render fills in the Field of each payload in b as the target's payload_handling
-// says. To decode, it sends every payload to the codec server in one request; each
-// payload it cannot decode is omitted with reason decode_failed and an error that
-// says why, and the cause goes to the log. Render returns an error only when ctx
-// ends before the payloads are decoded.
+// says. To decode, it sends every payload to the codec server in one request. If
+// the target has a redaction server, it then sends every payload it would show to
+// the redaction server in one request, and shows what that returns instead. Each
+// payload that is not decoded or not redacted is omitted with reason decode_failed
+// or redaction_failed and an error that says why, and the cause goes to the log.
+// Render returns an error only when ctx ends before the payloads are decoded and
+// redacted.
 func (b *Batch) Render(ctx context.Context) error {
-	switch {
-	case b.target != nil && b.target.handling == config.PayloadPassthrough:
+	t := b.target
+	if t == nil || t.handling != config.PayloadPassthrough && t.handling != config.PayloadDecode {
 		for i, p := range b.payloads {
-			// A payload whose data is not the JSON its encoding says is shown as stored.
-			*b.fields[i], _ = field("passthrough", p)
+			*b.fields[i] = omitted("payload_handling", "", p)
 		}
-	case b.target != nil && b.target.handling == config.PayloadDecode:
-		if len(b.payloads) > 0 {
-			return b.decode(ctx)
+		return nil
+	}
+	shown := slices.Clone(b.payloads)
+	handling := "passthrough"
+	if t.handling == config.PayloadDecode {
+		handling = "decoded"
+		if err := b.send(ctx, t.codec, "/decode", "decode_failed", shown); err != nil {
+			return err
 		}
-	default:
-		b.omit("payload_handling", "")
+	}
+	if t.redaction != nil {
+		if err := b.send(ctx, t.redaction, "", "redaction_failed", shown); err != nil {
+			return err
+		}
+	}
+	for i, p := range shown {
+		if p != nil {
+			// A passthrough payload whose data is not the JSON its encoding says is shown in base64.
+			*b.fields[i], _ = field(handling, p)
+		}
 	}
 	return nil
 }
 
-func (b *Batch) decode(ctx context.Context) error {
-	decoded, err := b.target.codec.send(ctx, "/decode", b.payloads)
+// send replaces each non-nil payload in shown with c's copy, or omits it with reason and sets it to nil.
+func (b *Batch) send(ctx context.Context, c *codec, path, reason string, shown []*commonpb.Payload) error {
+	var sent []int
+	var ps []*commonpb.Payload
+	for i, p := range shown {
+		if p != nil {
+			sent, ps = append(sent, i), append(ps, p)
+		}
+	}
+	if len(ps) == 0 {
+		return nil
+	}
+	returned, err := c.send(ctx, path, ps)
 	if err != nil {
-		b.omit("decode_failed", err.reason)
+		for _, i := range sent {
+			*b.fields[i], shown[i] = omitted(reason, err.reason, b.payloads[i]), nil
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		b.r.logger.ErrorContext(ctx, "payloads not decoded", "target", b.target.name, "error", err.Error())
+		b.r.logger.ErrorContext(ctx, "payloads omitted", "target", b.target.name, "reason", reason, "error", err.Error())
 		return nil
 	}
-	for i, p := range decoded {
-		f, ok := field("decoded", p)
-		if !ok {
+	for k, i := range sent {
+		shown[i] = returned[k]
+		if _, ok := field("decoded", returned[k]); !ok && b.target.handling == config.PayloadDecode {
 			// The encoding is json/plain or json/protobuf, so it holds no response content.
-			why := fmt.Sprintf("the codec server decoded the payload to encoding %s, but its data is not valid UTF-8 JSON", encoding(p))
-			f = omitted("decode_failed", why, b.payloads[i])
-			b.r.logger.ErrorContext(ctx, "payload not decoded", "target", b.target.name, "error", why)
+			why := fmt.Sprintf("the %s server returned the payload with encoding %s, but its data is not valid UTF-8 JSON", c.kind, encoding(returned[k]))
+			*b.fields[i], shown[i] = omitted(reason, why, b.payloads[i]), nil
+			b.r.logger.ErrorContext(ctx, "payload omitted", "target", b.target.name, "reason", reason, "error", why)
 		}
-		*b.fields[i] = f
 	}
 	return nil
 }
 
-func (b *Batch) omit(reason, why string) {
-	for i, p := range b.payloads {
-		*b.fields[i] = omitted(reason, why, p)
-	}
-}
-
 // omitted renders p, which a response leaves out for reason, as its encoding and
-// size as stored, without its data. why says why decoding failed, with reason decode_failed.
+// size as stored, without its data. why says why, with reason decode_failed or redaction_failed.
 func omitted(reason, why string, p *commonpb.Payload) Field {
 	enc, size := encoding(p), len(p.GetData())
 	return Field{Handling: "omitted", Reason: reason, Error: why, Encoding: &enc, SizeBytes: &size}

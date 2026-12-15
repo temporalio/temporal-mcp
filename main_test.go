@@ -352,7 +352,7 @@ func TestStdio(t *testing.T) {
 			for _, s := range check.Result.Stages {
 				statuses[s.Name] = s.Status
 			}
-			if want := map[string]string{"server": "ok", "namespace": "ok", "codec": "skipped"}; !maps.Equal(statuses, want) {
+			if want := map[string]string{"server": "ok", "namespace": "ok", "codec": "skipped", "redaction": "skipped"}; !maps.Equal(statuses, want) {
 				t.Errorf("check_connection = %s, want stage statuses %v", b, want)
 			}
 			for workflowType, wantStarted := range map[string]bool{"Declared": true, "Undeclared": false} {

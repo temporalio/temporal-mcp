@@ -44,7 +44,7 @@ See the [config reference](config.md#config-file-layout) for additional notation
 
 Required. Users sign in through Temporal Cloud's identity provider (`https://login.tmprl.cloud/`), and `resource` works the same as in [`auth`](config.md#auth). Access tokens must carry `resource` in their `aud` claim.
 
-- `required_scopes` (list of strings, optional): The scopes that every access token must carry in its `scope` or `scp` claim, matched exactly. Set it only if Temporal Cloud issued a scope for this server. Without it, any user with an access token that Temporal Cloud issued for this server can connect, and their Temporal Cloud roles still decide what they can do.
+- `required_scopes` (list of strings, optional): The scopes every access token must carry in its `scope` or `scp` claim. Set it only if Temporal Cloud issued a scope for this server.
 - `client_id` (string, required): The server's client ID at Temporal Cloud's identity provider.
 - `private_key` (secret, required): Where to read that client's PEM RSA private key, in PKCS #1 or PKCS #8 form. The server does not start if it cannot read or parse the key.
 

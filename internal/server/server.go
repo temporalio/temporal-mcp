@@ -224,6 +224,7 @@ func addTools(s *toolServer) []string {
 		InputSchema: searchSchedulesInputSchema(),
 	}, []string{
 		workflowservice.WorkflowService_ListSchedules_FullMethodName,
+		workflowservice.WorkflowService_DescribeWorkflowExecution_FullMethodName,
 		workflowservice.WorkflowService_ListWorkflowExecutions_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[searchSchedulesInput, envelope[scheduleSearch]] {
 		return searchSchedules(sn.cfg, sn.clients)
@@ -234,6 +235,7 @@ func addTools(s *toolServer) []string {
 		InputSchema: getSchedulesInputSchema(),
 	}, []string{
 		workflowservice.WorkflowService_DescribeSchedule_FullMethodName,
+		workflowservice.WorkflowService_DescribeWorkflowExecution_FullMethodName,
 		workflowservice.WorkflowService_ListWorkflowExecutions_FullMethodName,
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[getSchedulesInput, envelope[[]scheduleEntry]] {
 		return getSchedules(sn.cfg, sn.clients, sn.payloads)

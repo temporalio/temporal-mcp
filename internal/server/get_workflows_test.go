@@ -3026,30 +3026,73 @@ func TestToolsOnDevServer(t *testing.T) {
 		if err := c.TerminateWorkflow(ctx, second.StartWorkflowResult.WorkflowID, "", "stopped by test"); err != nil {
 			t.Fatal(err)
 		}
-		waitUntil(ctx, t, "Visibility to show the first, third and fourth runs running and the second terminated", func() bool {
-			for status, want := range map[string]int64{"Running": 3, "Terminated": 1} {
-				n, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Query: "TemporalScheduledById = 'orders-schedule' AND ExecutionStatus = '" + status + "'"})
-				if err != nil {
-					t.Fatal(err)
+		visible := func(schedule string, counts map[string]int64) func() bool {
+			return func() bool {
+				for status, want := range counts {
+					n, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Query: "TemporalScheduledById = '" + schedule + "' AND ExecutionStatus = '" + status + "'"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if n.GetCount() != want {
+						return false
+					}
 				}
-				if n.GetCount() != want {
-					return false
-				}
+				return true
 			}
-			return true
-		})
-		// Deleting the fourth run drops its Visibility record, as the end of the namespace's retention period does.
+		}
+		// Deleting the fourth run removes it, as the end of the namespace's retention period does.
 		if _, err := c.WorkflowService().DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{Namespace: "default", WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: fourth.StartWorkflowResult.WorkflowID}}); err != nil {
 			t.Fatal(err)
 		}
-		waitUntil(ctx, t, "Visibility to drop the fourth run", func() bool {
-			n, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Query: "WorkflowId = '" + fourth.StartWorkflowResult.WorkflowID + "'"})
-			if err != nil {
+		waitUntil(ctx, t, "Temporal to drop the fourth run", func() bool {
+			_, err := c.DescribeWorkflowExecution(ctx, fourth.StartWorkflowResult.WorkflowID, "")
+			return errors.As(err, new(*serviceerror.NotFound))
+		})
+
+		// Backfilling a range again reuses the workflow IDs of the first backfill's runs. The scheduler does not track AllowAll runs, so it never records how those runs ended.
+		backfilled, err := c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+			ID:     "backfilled-schedule",
+			Spec:   client.ScheduleSpec{CronExpressions: []string{"0 0 1,2 1 * 2020"}},
+			Action: &client.ScheduleWorkflowAction{ID: "backfilled", Workflow: continueOnce, Args: []any{false}, TaskQueue: fixture.TaskQueue},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		backfill := func(overlap enumspb.ScheduleOverlapPolicy) {
+			t.Helper()
+			r := client.ScheduleBackfill{Start: time.Date(2019, 12, 31, 0, 0, 0, 0, time.UTC), End: time.Date(2020, 1, 3, 0, 0, 0, 0, time.UTC), Overlap: overlap}
+			if err := backfilled.Backfill(ctx, client.ScheduleBackfillOptions{Backfill: []client.ScheduleBackfill{r}}); err != nil {
 				t.Fatal(err)
 			}
-			return n.GetCount() == 0
-		})
-		waitUntil(ctx, t, "Visibility to show both schedules and their four starts", func() bool {
+		}
+		backfill(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL)
+		waitUntil(ctx, t, "the first backfill's runs to continue as new and complete", visible("backfilled-schedule", map[string]int64{"ContinuedAsNew": 2, "Completed": 2}))
+		if err := backfilled.Update(ctx, client.ScheduleUpdateOptions{DoUpdate: func(in client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			in.Description.Schedule.Action = &client.ScheduleWorkflowAction{ID: "backfilled", Workflow: waitForSignal, TaskQueue: fixture.TaskQueue}
+			return &client.ScheduleUpdate{Schedule: &in.Description.Schedule}, nil
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		// The scheduler tracks runs that BufferAll starts, and writes the status a run closes with onto the first recent action with its workflow ID.
+		backfill(enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL)
+		var rerun []client.ScheduleActionResult
+		started := func(n int) {
+			t.Helper()
+			waitUntil(ctx, t, fmt.Sprintf("backfilled-schedule to make %d starts", n), func() bool {
+				desc, err := backfilled.Describe(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rerun = desc.Info.RecentActions
+				return len(rerun) == n
+			})
+		}
+		started(3)
+		if err := c.TerminateWorkflow(ctx, rerun[2].StartWorkflowResult.WorkflowID, "", "stopped by test"); err != nil {
+			t.Fatal(err)
+		}
+		started(4)
+		waitUntil(ctx, t, "Visibility to show all three schedules and their eight starts", func() bool {
 			iter, err := c.ScheduleClient().List(ctx, client.ScheduleListOptions{})
 			if err != nil {
 				t.Fatal(err)
@@ -3062,7 +3105,7 @@ func TestToolsOnDevServer(t *testing.T) {
 				}
 				n, starts = n+1, starts+len(s.RecentActions)
 			}
-			return n == 2 && starts == 4
+			return n == 3 && starts == 8
 		})
 
 		at := func(t time.Time) any { return t.Format(time.RFC3339Nano) }
@@ -3080,6 +3123,11 @@ func TestToolsOnDevServer(t *testing.T) {
 			"schedule_id": "paused-schedule", "workflow_type": "waitForSignal", "paused": true, "notes": "paused for maintenance", "next_action_time": "2099-01-01T00:15:00Z",
 			"latest_action": nil, "recent_action_counts": map[string]any{}, "oldest_action_time": nil,
 		}
+		backfilledRecent := []any{recentOf(rerun[0], "Completed"), recentOf(rerun[1], "Completed"), recentOf(rerun[2], "Terminated"), recentOf(rerun[3], "Running")}
+		backfilledEntry := map[string]any{
+			"schedule_id": "backfilled-schedule", "workflow_type": "waitForSignal", "paused": false, "notes": "", "next_action_time": nil,
+			"latest_action": backfilledRecent[3], "recent_action_counts": map[string]any{"Completed": 2.0, "Terminated": 1.0, "Running": 1.0}, "oldest_action_time": at(rerun[0].ActualTime),
+		}
 		listed := map[any]any{}
 		name, args := "search_schedules", map[string]any{"target": "local", "page_size": 1}
 		for calls := 1; ; calls++ {
@@ -3090,7 +3138,7 @@ func TestToolsOnDevServer(t *testing.T) {
 			if env["complete"] == true {
 				break
 			}
-			if calls == 3 {
+			if calls == 4 {
 				t.Fatalf("still not complete after %d pages of 1", calls)
 			}
 			next := env["next_call"].(map[string]any)
@@ -3099,7 +3147,7 @@ func TestToolsOnDevServer(t *testing.T) {
 				t.Errorf("next_call target = %v, want the target's name, dev", args["target"])
 			}
 		}
-		if want := map[any]any{"orders-schedule": ordersEntry, "paused-schedule": pausedEntry}; !reflect.DeepEqual(listed, want) {
+		if want := map[any]any{"orders-schedule": ordersEntry, "paused-schedule": pausedEntry, "backfilled-schedule": backfilledEntry}; !reflect.DeepEqual(listed, want) {
 			t.Errorf("listed schedules = %#v, want %#v", listed, want)
 		}
 		if got := callTool(t, "search_schedules", map[string]any{"target": "dev", "query": "TemporalSchedulePaused = true"})["result"]; !reflect.DeepEqual(got, map[string]any{"schedules": []any{pausedEntry}}) {
@@ -3157,13 +3205,13 @@ func TestToolsOnDevServer(t *testing.T) {
 				"update_time":         at(pausedDesc.Info.LastUpdateAt),
 			},
 		}
-		env := callTool(t, "get_schedules", map[string]any{"target": "local", "schedule_ids": []any{"orders-schedule", "paused-schedule", "no-such-schedule"}})
+		env := callTool(t, "get_schedules", map[string]any{"target": "local", "schedule_ids": []any{"orders-schedule", "paused-schedule", "no-such-schedule", "backfilled-schedule", "backfilled-schedule"}})
 		if env["target"] != "dev" || env["complete"] != true || env["next_call"] != nil {
 			t.Errorf("envelope = %#v, want target dev, complete true and next_call null", env)
 		}
 		entries := env["result"].([]any)
-		if len(entries) != 3 {
-			t.Fatalf("get_schedules = %#v, want 3 entries", entries)
+		if len(entries) != 5 {
+			t.Fatalf("get_schedules = %#v, want 5 entries", entries)
 		}
 		if want := []any{
 			map[string]any{"schedule_id": "orders-schedule", "schedule": wantOrders, "error": nil},
@@ -3174,6 +3222,13 @@ func TestToolsOnDevServer(t *testing.T) {
 		missing := entries[2].(map[string]any)
 		if e, _ := missing["error"].(map[string]any); missing["schedule_id"] != "no-such-schedule" || missing["schedule"] != nil || e["code"] != "not_found" {
 			t.Errorf("entry for no-such-schedule = %#v, want error not_found and no schedule", missing)
+		}
+		info := entries[3].(map[string]any)["schedule"].(map[string]any)["info"].(map[string]any)
+		if got, want := []any{info["recent_actions"], info["running_workflows"]}, []any{backfilledRecent, []any{runOf(rerun[3])}}; !reflect.DeepEqual(got, want) {
+			t.Errorf("backfilled-schedule's recent_actions and running_workflows = %#v\nwant %#v", got, want)
+		}
+		if !reflect.DeepEqual(entries[4], entries[3]) {
+			t.Errorf("second backfilled-schedule entry = %#v\nwant the first, %#v", entries[4], entries[3])
 		}
 		runs := callTool(t, "get_workflows", map[string]any{"target": "dev", "workflows": []any{run}})["result"].([]any)
 		if got := runs[0].(map[string]any)["run"].(map[string]any); got["run_id"] != run["run_id"] || got["type"] != "OrderWorkflow" || got["status"] != "Running" {
@@ -3191,6 +3246,34 @@ func TestToolsOnDevServer(t *testing.T) {
 			if !reflect.DeepEqual(a["input"], []any{tt.input}) || !reflect.DeepEqual(a["memo"], map[string]any{"note": tt.memo}) {
 				t.Errorf("%s: input = %#v, memo = %#v; want %#v and note %#v", tt.target, a["input"], a["memo"], tt.input, tt.memo)
 			}
+		}
+
+		// The scheduler keeps its last 10 actions, so only Visibility has the oldest of 11 running runs.
+		crowded, err := c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+			ID:     "crowded-schedule",
+			Spec:   client.ScheduleSpec{CronExpressions: []string{"0 0 1-11 1 * 2020"}},
+			Action: &client.ScheduleWorkflowAction{ID: "crowded", Workflow: waitForSignal, TaskQueue: fixture.TaskQueue},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := crowded.Backfill(ctx, client.ScheduleBackfillOptions{Backfill: []client.ScheduleBackfill{{Start: time.Date(2019, 12, 31, 0, 0, 0, 0, time.UTC), End: time.Date(2020, 1, 12, 0, 0, 0, 0, time.UTC), Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL}}}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(ctx, t, "crowded-schedule to make 11 starts and Visibility to show them running", func() bool {
+			desc, err := crowded.Describe(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return desc.Info.NumActions == 11 && visible("crowded-schedule", map[string]int64{"Running": 11})()
+		})
+		oldest, err := c.DescribeWorkflowExecution(ctx, "crowded-2020-01-01T00:00:00Z", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		crowdedRunning := callTool(t, "get_schedules", map[string]any{"target": "dev", "schedule_ids": []any{"crowded-schedule"}})["result"].([]any)[0].(map[string]any)["schedule"].(map[string]any)["info"].(map[string]any)["running_workflows"].([]any)
+		if want := map[string]any{"workflow_id": "crowded-2020-01-01T00:00:00Z", "run_id": oldest.GetWorkflowExecutionInfo().GetExecution().GetRunId()}; len(crowdedRunning) != 11 || !reflect.DeepEqual(crowdedRunning[10], want) {
+			t.Errorf("crowded-schedule's running_workflows = %#v, want 11 runs, the last %#v", crowdedRunning, want)
 		}
 	})
 }

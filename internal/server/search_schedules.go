@@ -73,14 +73,10 @@ func searchSchedules(cfg *config.Config, clients *temporal.Clients) mcp.ToolHand
 			return nil, none, queryError(err, "")
 		}
 		recent := make([][]scheduleActionResult, len(resp.GetSchedules()))
-		var actions []*scheduleActionResult
 		for i, s := range resp.GetSchedules() {
 			recent[i] = actionResults(s.GetInfo().GetRecentActions())
-			for j := range recent[i] {
-				actions = append(actions, &recent[i][j])
-			}
 		}
-		if err := resolveRunning(ctx, t, svc, actions); err != nil {
+		if _, _, err := resolveRunning(ctx, t, svc, recent, ""); err != nil {
 			return nil, none, err
 		}
 		out := envelope[scheduleSearch]{Target: &t.Name, Result: scheduleSearch{Schedules: []scheduleMatch{}}, Complete: len(resp.GetNextPageToken()) == 0}

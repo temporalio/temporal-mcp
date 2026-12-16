@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -147,6 +148,7 @@ func getSchedules(cfg *config.Config, clients *temporal.Clients, payloads *paylo
 		entries := make([]scheduleEntry, len(in.ScheduleIDs))
 		batches := make([]*payload.Batch, len(in.ScheduleIDs))
 		cuts := make([]bool, len(in.ScheduleIDs))
+		recent := make([][]scheduleActionResult, len(in.ScheduleIDs))
 		if err := inParallel(ctx, len(in.ScheduleIDs), func(ctx context.Context, i int) error {
 			batches[i] = payloads.Batch(t.Name)
 			entries[i] = scheduleEntry{ScheduleID: in.ScheduleIDs[i]}
@@ -162,24 +164,26 @@ func getSchedules(cfg *config.Config, clients *temporal.Clients, payloads *paylo
 				}
 				return callError(err, "schedule_ids", i)
 			}
-			entries[i].Schedule = s
+			entries[i].Schedule, recent[i] = s, s.Info.RecentActions
 			return nil
 		}); err != nil {
 			return nil, none, err
 		}
-		var unconfirmed []*scheduleActionResult
-		for _, e := range entries {
+		running, described, err := resolveRunning(ctx, t, svc, recent, "schedule_ids")
+		if err != nil {
+			return nil, none, err
+		}
+		for i, e := range entries {
 			if e.Schedule == nil {
 				continue
 			}
-			for i, a := range e.Schedule.Info.RecentActions {
-				if !slices.ContainsFunc(e.Schedule.Info.RunningWorkflows, func(r execution) bool { return r.WorkflowID == a.StartWorkflowResult.WorkflowID }) {
-					unconfirmed = append(unconfirmed, &e.Schedule.Info.RecentActions[i])
+			for _, r := range e.Schedule.Info.RunningWorkflows {
+				if _, ok := described[r.WorkflowID]; !ok {
+					running[i] = append(running[i], r)
 				}
 			}
-		}
-		if err := resolveRunning(ctx, t, svc, unconfirmed); err != nil {
-			return nil, none, err
+			cuts[i] = cuts[i] || len(running[i]) > maxListItems
+			e.Schedule.Info.RunningWorkflows = append([]execution{}, running[i][:min(len(running[i]), maxListItems)]...)
 		}
 		batch := payloads.Batch(t.Name)
 		for _, b := range batches {
@@ -192,7 +196,7 @@ func getSchedules(cfg *config.Config, clients *temporal.Clients, payloads *paylo
 	}
 }
 
-// readSchedule returns the schedule with the given ID, without its running workflows, which runningWorkflows lists.
+// readSchedule returns the schedule with the given ID, without its running workflows.
 func readSchedule(ctx context.Context, t *config.Target, svc workflowservice.WorkflowServiceClient, id string, batch *payload.Batch) (*schedule, error) {
 	desc, err := callTemporal(ctx, t, func(ctx context.Context, opts ...grpc.CallOption) (*workflowservice.DescribeScheduleResponse, error) {
 		return svc.DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{Namespace: t.Namespace, ScheduleId: id}, opts...)
@@ -263,10 +267,9 @@ func readSchedule(ctx context.Context, t *config.Target, svc workflowservice.Wor
 	return s, nil
 }
 
-// runningWorkflows returns up to maxListItems of the runs, newest first, that Visibility shows running with
-// TemporalScheduledById set to the schedule ID id, and whether it left any out. It reads Visibility because
-// DescribeSchedule's running_workflows leaves out the runs that overlap under the AllowAll overlap policy, and gives a
-// workflow's first run ID after it retries or continues as new.
+// runningWorkflows returns one page of up to maxListItems+1 runs, newest first, that Visibility shows running with
+// TemporalScheduledById set to the schedule ID id, and whether more remain. It reads Visibility because
+// DescribeSchedule's running_workflows leaves out every run started under the AllowAll overlap policy.
 func runningWorkflows(ctx context.Context, t *config.Target, svc workflowservice.WorkflowServiceClient, id string) ([]execution, bool, error) {
 	running, err := callTemporal(ctx, t, func(ctx context.Context, opts ...grpc.CallOption) (*workflowservice.ListWorkflowExecutionsResponse, error) {
 		return svc.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{
@@ -279,11 +282,10 @@ func runningWorkflows(ctx context.Context, t *config.Target, svc workflowservice
 		return nil, false, err
 	}
 	out := []execution{}
-	executions := running.GetExecutions()
-	for _, e := range executions[:min(len(executions), maxListItems)] {
+	for _, e := range running.GetExecutions() {
 		out = append(out, execution{WorkflowID: e.GetExecution().GetWorkflowId(), RunID: e.GetExecution().GetRunId()})
 	}
-	return out, len(executions) > maxListItems || len(running.GetNextPageToken()) > 0, nil
+	return out, len(running.GetNextPageToken()) > 0, nil
 }
 
 func actionResults(actions []*schedulepb.ScheduleActionResult) []scheduleActionResult {
@@ -299,43 +301,111 @@ func actionResults(actions []*schedulepb.ScheduleActionResult) []scheduleActionR
 	return out
 }
 
-// resolveRunning replaces each Running status in actions with the status of the latest run of its workflow, or
-// Unspecified if Visibility has no run of it, read from one Visibility list of their workflows' runs that leaves out
-// those that continued as new, since each has a later run.
-func resolveRunning(ctx context.Context, t *config.Target, svc workflowservice.WorkflowServiceClient, actions []*scheduleActionResult) error {
+// resolveRunning corrects the status of some actions in recent, each schedule's recent actions: those shown Running,
+// and those that share a workflow ID with another recent action of their schedule. Each gets the status of the runs its
+// start began. It returns each schedule's actions still running as their latest runs, newest first, and the latest run
+// of each workflow it described, nil if Temporal has none. With list set, the message of an error describing a workflow
+// starts with its schedule's path, such as schedule_ids[3].
+func resolveRunning(ctx context.Context, t *config.Target, svc workflowservice.WorkflowServiceClient, recent [][]scheduleActionResult, list string) ([][]execution, map[string]*workflowpb.WorkflowExecutionInfo, error) {
 	running := enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING.String()
-	actions = slices.DeleteFunc(slices.Clone(actions), func(a *scheduleActionResult) bool { return a.StartWorkflowStatus != running })
-	if len(actions) == 0 {
-		return nil
+	// The scheduler writes a closing status onto the first recent action with the run's workflow ID, so it is only
+	// reliable for a workflow ID that one recent action has.
+	stale := func(actions []scheduleActionResult, a *scheduleActionResult) bool {
+		return a.StartWorkflowStatus == running || slices.ContainsFunc(actions, func(b scheduleActionResult) bool {
+			return b.StartWorkflowResult.WorkflowID == a.StartWorkflowResult.WorkflowID && b.StartWorkflowResult.RunID != a.StartWorkflowResult.RunID
+		})
 	}
-	ids := make([]string, len(actions))
-	for i, a := range actions {
-		ids[i] = queryLiteral(a.StartWorkflowResult.WorkflowID)
+	var ids []string
+	owners := map[string]int{}
+	starts := map[string]bool{}
+	for i, actions := range recent {
+		for j, a := range actions {
+			starts[a.StartWorkflowResult.RunID] = true
+			if _, ok := owners[a.StartWorkflowResult.WorkflowID]; !ok && stale(actions, &actions[j]) {
+				owners[a.StartWorkflowResult.WorkflowID] = i
+				ids = append(ids, a.StartWorkflowResult.WorkflowID)
+			}
+		}
 	}
-	query := "WorkflowId IN (" + strings.Join(ids, ", ") + ") AND ExecutionStatus != 'ContinuedAsNew'"
-	latest := map[string]*workflowpb.WorkflowExecutionInfo{}
+	latest := make([]*workflowpb.WorkflowExecutionInfo, len(ids))
+	if err := inParallel(ctx, len(ids), func(ctx context.Context, i int) error {
+		desc, err := callTemporal(ctx, t, func(ctx context.Context, opts ...grpc.CallOption) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			return svc.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{Namespace: t.Namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: ids[i]}}, opts...)
+		})
+		latest[i] = desc.GetWorkflowExecutionInfo()
+		if te := (*toolError)(nil); err == nil || errors.As(err, &te) && te.Code == "not_found" {
+			return nil
+		}
+		if list != "" {
+			return callError(err, list, owners[ids[i]])
+		}
+		return err
+	}); err != nil {
+		return nil, nil, err
+	}
+	described := map[string]*workflowpb.WorkflowExecutionInfo{}
+	for i, info := range latest {
+		described[ids[i]], starts[info.GetFirstRunId()] = info, true
+	}
+	out := make([][]execution, len(recent))
+	ended := map[string][]*scheduleActionResult{}
+	var quoted []string
+	for i, actions := range recent {
+		for j := len(actions) - 1; j >= 0; j-- {
+			a := &actions[j]
+			if !stale(actions, a) {
+				continue
+			}
+			// Another first run means a later start reused the workflow ID after the action's runs ended.
+			info := described[a.StartWorkflowResult.WorkflowID]
+			if info != nil && info.GetFirstRunId() != a.StartWorkflowResult.RunID {
+				a.StartWorkflowStatus = enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED.String()
+				ended[a.StartWorkflowResult.RunID] = append(ended[a.StartWorkflowResult.RunID], a)
+				if q := queryLiteral(a.StartWorkflowResult.WorkflowID); !slices.Contains(quoted, q) {
+					quoted = append(quoted, q)
+				}
+				continue
+			}
+			if a.StartWorkflowStatus = info.GetStatus().String(); a.StartWorkflowStatus == running {
+				out[i] = append(out[i], execution{WorkflowID: a.StartWorkflowResult.WorkflowID, RunID: info.GetExecution().GetRunId()})
+			}
+		}
+	}
+	if len(ended) == 0 {
+		return out, described, nil
+	}
+	runs := map[string][]*workflowpb.WorkflowExecutionInfo{}
 	var token []byte
 	for {
 		resp, err := callTemporal(ctx, t, func(ctx context.Context, opts ...grpc.CallOption) (*workflowservice.ListWorkflowExecutionsResponse, error) {
-			return svc.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{Namespace: t.Namespace, NextPageToken: token, Query: query}, opts...)
+			return svc.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{Namespace: t.Namespace, NextPageToken: token, Query: "WorkflowId IN (" + strings.Join(quoted, ", ") + ")"}, opts...)
 		})
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		for _, e := range resp.GetExecutions() {
-			id := e.GetExecution().GetWorkflowId()
-			if l := latest[id]; l == nil || e.GetStartTime().AsTime().After(l.GetStartTime().AsTime()) {
-				latest[id] = e
-			}
+			runs[e.GetExecution().GetWorkflowId()] = append(runs[e.GetExecution().GetWorkflowId()], e)
 		}
 		if token = resp.GetNextPageToken(); len(token) == 0 {
 			break
 		}
 	}
-	for _, a := range actions {
-		a.StartWorkflowStatus = latest[a.StartWorkflowResult.WorkflowID].GetStatus().String()
+	// Runs of one workflow ID never overlap, so a start's runs are those from its own up to the next start.
+	for _, rs := range runs {
+		slices.SortFunc(rs, func(a, b *workflowpb.WorkflowExecutionInfo) int {
+			return a.GetStartTime().AsTime().Compare(b.GetStartTime().AsTime())
+		})
+		var chain []*scheduleActionResult
+		for _, r := range rs {
+			if starts[r.GetExecution().GetRunId()] {
+				chain = ended[r.GetExecution().GetRunId()]
+			}
+			for _, a := range chain {
+				a.StartWorkflowStatus = r.GetStatus().String()
+			}
+		}
 	}
-	return nil
+	return out, described, nil
 }
 
 // queryLiteral returns s as a string literal of a Visibility query, escaped so that s cannot end it.

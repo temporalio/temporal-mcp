@@ -1,6 +1,6 @@
 module github.com/temporalio/temporal-mcp
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/coreos/go-oidc/v3 v3.21.0
@@ -14,7 +14,7 @@ require (
 	go.temporal.io/sdk v1.52.0
 	go.temporal.io/server v1.32.2
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )

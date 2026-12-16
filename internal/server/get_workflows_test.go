@@ -601,15 +601,19 @@ func TestToolsOnDevServer(t *testing.T) {
 	codecHandler := converter.NewPayloadCodecHTTPHandler(zlib)
 	codecServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/redact" {
-			// As a redaction server, it replaces each payload with the JSON string "redacted".
+			// As a redaction server, it replaces payloads alternately with JSON that has no message and with empty payloads.
 			var in commonpb.Payloads
 			if body, err := io.ReadAll(r.Body); err != nil || protojson.Unmarshal(body, &in) != nil {
 				http.Error(w, "not payloads", http.StatusBadRequest)
 				return
 			}
 			out := &commonpb.Payloads{}
-			for range in.GetPayloads() {
-				out.Payloads = append(out.Payloads, &commonpb.Payload{Metadata: map[string][]byte{converter.MetadataEncoding: []byte(converter.MetadataEncodingJSON)}, Data: []byte(`"redacted"`)})
+			for i := range in.GetPayloads() {
+				p := &commonpb.Payload{}
+				if i%2 == 0 {
+					p = &commonpb.Payload{Metadata: map[string][]byte{converter.MetadataEncoding: []byte(converter.MetadataEncodingJSON)}, Data: []byte(`{}`)}
+				}
+				out.Payloads = append(out.Payloads, p)
 			}
 			b, _ := protojson.Marshal(out)
 			w.Write(b)

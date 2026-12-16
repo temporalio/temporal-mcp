@@ -2,8 +2,8 @@
 // Temporal CLI's --codec-endpoint: a POST to the codec endpoint's /decode or /encode
 // path, or to the redaction server's URL, with the payloads as
 // temporal.api.common.v1.Payloads in proto JSON, the target's namespace in the
-// X-Namespace header, and a codec's configured Authorization header and
-// passthrough headers of the tool call's HTTP request.
+// X-Namespace header, and, for a codec, its configured Authorization header and the
+// configured passthrough headers of the tool call's HTTP request.
 
 package payload
 

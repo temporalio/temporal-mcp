@@ -630,8 +630,8 @@ func cutList[T any](items []T, cuts *listCuts, types ...enumspb.EventType) summa
 
 // decodeMessages replaces the message of each failureMessage in summary whose attributes the SDK encoded with the
 // message in those attributes when the target's payload_handling shows them as JSON, and otherwise sets
-// message_unavailable to why it does not. redacted says that the target has a redaction server, and then attributes
-// shown as JSON without a string message are unavailable as redacted.
+// message_unavailable to why it does not. redacted says whether the target has a redaction server, and if it does,
+// attributes shown without a string message get message_unavailable redacted.
 func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySummary, redacted bool) error {
 	fields := map[*failureMessage]*payload.Field{}
 	add := func(f *failureMessage) {
@@ -663,8 +663,8 @@ func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySu
 		switch {
 		case parsed && attributes.Message != nil:
 			f.Message = *attributes.Message
-		case redacted && ok:
-			// The redaction server's copy of the attributes has no message.
+		case redacted && field.Handling != "omitted":
+			// The redaction server's copy of the attributes has no readable message.
 			f.MessageUnavailable = new("redacted")
 		case parsed:
 			f.Message = ""

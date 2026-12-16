@@ -207,7 +207,7 @@ func TestRenderRedacts(t *testing.T) {
 	t.Cleanup(codecServer.Close)
 	var mu sync.Mutex
 	var requests []string
-	// The redaction server redacts each payload to "redacted", except one whose data holds "cut" to JSON that is not valid.
+	// The redaction server replaces each payload with "redacted", or with JSON that is not valid if its data holds "cut".
 	redactionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in commonpb.Payloads
 		body, _ := io.ReadAll(r.Body)

@@ -52,7 +52,7 @@ When a token exchange fails, the server logs the cause, and [Interpreting Failur
 
 ## Each user's targets
 
-Each user sees the Temporal Cloud namespaces they can read, as long as the namespace is active (or being updated) and uses API keys rather than mTLS. A target is named by its namespace ID, such as `payments-prod.a1b2c`, and shows the namespace's description from Temporal Cloud, plus any settings from its entry in [`namespaces`](#namespaces). Temporal Cloud decides what each user can do on a namespace, and users only see a namespace's workflows and codec if they can read it.
+Each user sees the Temporal Cloud namespaces they can read, as long as the namespace is active (or being updated) and uses API keys rather than mTLS. A target is named by its namespace ID, such as `payments-prod.a1b2c`, and shows the namespace's description from Temporal Cloud, plus any settings from its entry in [`namespaces`](#namespaces). Temporal Cloud decides what each user can do on a namespace, and users only see a namespace's workflows, codec and redaction server if they can read it.
 
 ## `namespaces`
 

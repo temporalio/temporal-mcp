@@ -199,11 +199,27 @@ func (b *Batch) Render(ctx context.Context) error {
 		return nil
 	}
 	shown := slices.Clone(b.payloads)
-	handling := "passthrough"
+	handling, shownFrom, invalidReason := "passthrough", t.codec, "decode_failed"
+	if t.redaction != nil {
+		shownFrom, invalidReason = t.redaction, "redaction_failed"
+	}
+	omitInvalid := func(i int, c *codec, reason string) {
+		// The encoding is json/plain or json/protobuf, so it holds no response content.
+		why := fmt.Sprintf("the %s server returned the payload with encoding %s, but its data is not valid UTF-8 JSON", c.kind, encoding(shown[i]))
+		*b.fields[i], shown[i] = omitted(reason, why, b.payloads[i]), nil
+		b.r.logger.ErrorContext(ctx, "payload omitted", "target", t.name, "reason", reason, "error", why)
+	}
 	if t.handling == config.PayloadDecode {
 		handling = "decoded"
 		if err := b.send(ctx, t.codec, "/decode", "decode_failed", shown); err != nil {
 			return err
+		}
+	}
+	if t.handling == config.PayloadDecode && t.redaction != nil {
+		for i, p := range shown {
+			if p != nil && !valid(p) {
+				omitInvalid(i, t.codec, "decode_failed")
+			}
 		}
 	}
 	if t.redaction != nil {
@@ -213,8 +229,13 @@ func (b *Batch) Render(ctx context.Context) error {
 	}
 	for i, p := range shown {
 		if p != nil {
-			// A passthrough payload whose data is not the JSON its encoding says is shown in base64.
-			*b.fields[i], _ = field(handling, p)
+			if f, ok := field(handling, p); ok {
+				*b.fields[i] = f
+			} else if handling == "passthrough" {
+				*b.fields[i] = stored(handling, p)
+			} else {
+				omitInvalid(i, shownFrom, invalidReason)
+			}
 		}
 	}
 	return nil
@@ -245,12 +266,6 @@ func (b *Batch) send(ctx context.Context, c *codec, path, reason string, shown [
 	}
 	for k, i := range sent {
 		shown[i] = returned[k]
-		if _, ok := field("decoded", returned[k]); !ok && b.target.handling == config.PayloadDecode {
-			// The encoding is json/plain or json/protobuf, so it holds no response content.
-			why := fmt.Sprintf("the %s server returned the payload with encoding %s, but its data is not valid UTF-8 JSON", c.kind, encoding(returned[k]))
-			*b.fields[i], shown[i] = omitted(reason, why, b.payloads[i]), nil
-			b.r.logger.ErrorContext(ctx, "payload omitted", "target", b.target.name, "reason", reason, "error", why)
-		}
 	}
 	return nil
 }
@@ -262,22 +277,30 @@ func omitted(reason, why string, p *commonpb.Payload) Field {
 	return Field{Handling: "omitted", Reason: reason, Error: why, Encoding: &enc, SizeBytes: &size}
 }
 
-// field renders p with the given handling: as JSON if its encoding is binary/null,
-// or a JSON one and its data is valid UTF-8 JSON, and otherwise as its encoding and
-// bytes. ok is false if p's encoding is a JSON one but its data is not valid UTF-8 JSON.
+// field renders p with the given handling: as JSON if its encoding is binary/null
+// or a JSON one, and otherwise as its encoding and bytes. If p's encoding is a JSON
+// one but its data is not valid UTF-8 JSON, field renders nothing and ok is false.
 func field(handling string, p *commonpb.Payload) (f Field, ok bool) {
 	switch encoding(p) {
 	case converter.MetadataEncodingNil:
 		return Field{Handling: handling, Value: json.RawMessage("null")}, true
 	case converter.MetadataEncodingJSON, converter.MetadataEncodingProtoJSON:
-		// Kept as raw JSON, so that numbers keep every digit.
-		data := p.GetData()
-		if !utf8.Valid(data) || !json.Valid(data) {
-			return stored(handling, p), false
+		if !valid(p) {
+			return Field{}, false
 		}
-		return Field{Handling: handling, Value: json.RawMessage(data)}, true
+		// Kept as raw JSON, so that numbers keep every digit.
+		return Field{Handling: handling, Value: json.RawMessage(p.GetData())}, true
 	}
 	return stored(handling, p), true
+}
+
+// valid reports false only when p's encoding is a JSON one and its data is not valid UTF-8 JSON.
+func valid(p *commonpb.Payload) bool {
+	switch encoding(p) {
+	case converter.MetadataEncodingJSON, converter.MetadataEncodingProtoJSON:
+		return utf8.Valid(p.GetData()) && json.Valid(p.GetData())
+	}
+	return true
 }
 
 func stored(handling string, p *commonpb.Payload) Field {

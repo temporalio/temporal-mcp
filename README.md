@@ -88,7 +88,7 @@ Without `--stdio`, `temporal-mcp` serves MCP at `/mcp` on the config's `listen` 
 
 ## Build from source
 
-With Go 1.27.4 or later:
+With Go 1.27.5 or later:
 
 ```sh
 go build -o bin/ .

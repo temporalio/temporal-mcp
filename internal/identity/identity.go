@@ -137,8 +137,8 @@ func scopesSupported(a *config.Auth) []string {
 // required scopes in its scope or scp claim. A missing or invalid token gets a
 // 401, and a valid token without a required scope a 403. Both get a
 // WWW-Authenticate challenge that points to the protected resource metadata
-// and lists the advertised scopes, with error="invalid_token" for an invalid
-// token and error="insufficient_scope" for a missing scope. A token that
+// and lists the advertised scopes, if any, with error="invalid_token" for an
+// invalid token and error="insufficient_scope" for a missing scope. A token that
 // cannot be checked yet gets a 500 with no challenge: when the issuer's
 // discovery or signing keys are unavailable, or when the token's key is
 // unknown and the request skipped fetching the keys because they were last
@@ -153,7 +153,10 @@ func scopesSupported(a *config.Auth) []string {
 func RequireToken(a *config.Auth, exactExpiry bool, logger *slog.Logger, next http.Handler) http.Handler {
 	verify := newVerifier(a, exactExpiry, logger)
 	opts := &auth.RequireBearerTokenOptions{ClockSkew: jwt.DefaultLeeway}
-	header := fmt.Sprintf("Bearer resource_metadata=%q, scope=%q", metadataURL(a.Resource), strings.Join(scopesSupported(a), " "))
+	header := fmt.Sprintf("Bearer resource_metadata=%q", metadataURL(a.Resource))
+	if scopes := scopesSupported(a); len(scopes) > 0 {
+		header += fmt.Sprintf(", scope=%q", strings.Join(scopes, " "))
+	}
 	unwrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c := w.(*challenge)
 		caller := CallerFromTokenInfo(auth.TokenInfoFromContext(r.Context()))

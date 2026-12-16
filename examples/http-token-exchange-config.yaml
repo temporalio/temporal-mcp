@@ -6,8 +6,6 @@
 token_exchange:
   # Where MCP clients reach this server.
   resource: https://temporal-mcp.example.com/mcp
-  # The scope every access token for this server carries in its scope or scp claim.
-  required_scopes: [temporal.read]
   # This server's client at Temporal Cloud's identity provider, which authenticates with a private key JWT.
   client_id: pZ7qL2wN9xR4tV6yB3mK8cF1hJ5sD0gA
   private_key: {file: /etc/temporal-mcp/token-exchange.key}

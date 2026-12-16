@@ -239,7 +239,6 @@ codecs:
   orders: {endpoint: %s}
 token_exchange:
   resource: https://mcp.example.com/mcp
-  required_scopes: [temporal.read]
   client_id: temporal-mcp
   private_key: {file: %q}
 namespaces:
@@ -277,7 +276,7 @@ namespaces:
 	t.Cleanup(srv.Close)
 	sessions := map[string]*mcp.ClientSession{}
 	for _, caller := range []string{"alice", "erin", "bob", "carol", "dave", "frank"} {
-		token := sign(map[string]any{"email": caller + "@acme.example", "aud": "https://mcp.example.com/mcp"})
+		token := sign(map[string]any{"email": caller + "@acme.example", "aud": "https://mcp.example.com/mcp", "scope": nil})
 		callers[token] = caller
 		if sessions[caller], err = mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", HTTPClient: &http.Client{Transport: bearer(token)}}, nil); err != nil {
 			t.Fatal(err)

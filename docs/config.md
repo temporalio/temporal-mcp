@@ -95,7 +95,7 @@ Required, with at least one target. Each target is a Temporal namespace that age
   - `key_file` (filename, required): The certificate's PEM private key.
 - `payload_handling` (string, default `omit`): How tool responses show the target's payloads, one of `omit`, `passthrough` or `decode`, described under [Payloads and `codecs`](#payloads-and-codecs).
 - `codec` (string, required with `payload_handling: decode`): The name of the target's codec server in `codecs`. The server also uses it to encode the input of the workflows that agents start and of the queries they send, whatever the `payload_handling` is. So a target whose payloads are encrypted needs a `codec` even without `decode`. Otherwise, that workflow input is stored unencrypted.
-- `payload_redaction_server` (url, optional): The URL of a server that redacts the target's payloads before agents see them, described under [Payloads and `codecs`](#payloads-and-codecs). It isn't allowed with `payload_handling: omit`.
+- `payload_redaction_server` (url, optional): The URL of a server you run to redact the target's payloads before agents see them, described under [Redaction servers](#redaction-servers). It needs `payload_handling` set to `passthrough` or `decode`. The URL must be `https`, except on `localhost` or a loopback IP address, and must not redirect.
 - `workflows` (list, optional): The workflows that agents may start on the target with `start_workflow`. `start_workflow` can't start any others. Agents can start them only with [`allow_writes: true`](#allow_writes). With `authorization`, they can start only the ones their profiles give.
   - `type` (string, required): The workflow type, such as `OrderBackfillWorkflow`. Each type must be unique within the target.
   - `task_queue` (string, required): The task queue the workflow's runs start on.
@@ -118,7 +118,7 @@ Don't use the **Generate API Key** button on a namespace's page. It issues a key
 
 Payloads are your application's data in Temporal, such as workflow inputs and results, memos, heartbeat details and failure details. Each target's `payload_handling` says how tool responses show them:
 
-- `omit` leaves out each payload's data and shows only its encoding and size, so agents can tell what's there without reading it. Only payloads are hidden, so agents still see failure messages, stack traces, termination reasons and search attribute values.
+- `omit` leaves out each payload's data and shows only its encoding and size, so agents can tell what's there without reading it. Only payloads are hidden, so agents still see termination reasons and search attribute values. They also see failure messages and stack traces, unless your workers encode failures into payloads, though Go workers still send a failed query's error message in plain text.
 - `passthrough` shows payloads as Temporal stores them. JSON payloads, such as those from the SDKs' default data converter, show up as JSON. Other payloads show up in base64, and agents can't read them if your application encrypts or compresses them.
 - `decode` has the target's codec server decode payloads, then shows them as `passthrough` does. If the request to the codec server fails, or it returns invalid JSON, those payloads are left out just like with `omit`, and the server logs why.
 
@@ -131,13 +131,17 @@ A codec server is the HTTP service that encodes and decodes payloads for the Tem
   - `name` (string, required): The header's name on the tool call's request.
   - `send_as` (string, default `name`): The header's name on requests to the codec server.
 
-To redact payloads before agents see them, set the target's `payload_redaction_server` to the URL of a redaction server that you run. It works with `passthrough` and `decode`. For each tool call, the server sends the redaction server every payload the response shows, in one request, and shows the copies it returns instead. With `passthrough`, it sends the payloads as Temporal stores them. With `decode`, it sends the decoded payloads and leaves out any that `decode` would leave out. The redaction server gets only the payloads that `omit` would leave out, so it doesn't redact termination reasons, search attribute values, or failure messages and stack traces that the SDK didn't encode.
+Agents can check the connection to a target's codec server with `check_connection`.
 
-The redaction server takes and returns payloads the same way a codec server's `/decode` does. The server sends a `POST` to the URL exactly as you set it, with the target's `namespace` in the `X-Namespace` header, and the redaction server must return the same number of payloads in the same order. The URL needs to be `https` unless the redaction server runs on `localhost` or a loopback IP address. The server also doesn't follow redirects, so use the redaction server's final URL. The redaction server's certificate must chain to a [trusted CA](#trusted-cas).
+### Redaction servers
 
-If the request to the redaction server fails, those payloads are left out just like with `omit`, and the server logs why. With `decode`, any payload that the redaction server returns as invalid JSON is left out too. Agents still get the rest of the response.
+When you set a target's `payload_redaction_server`, `temporal-mcp` sends the payloads in each tool response to that URL in one request, and agents see what it returns instead. The server at that URL is your redaction server, and it can mask or remove any data in the payloads that agents shouldn't read.
 
-Agents can check the connection to a target's codec server and redaction server with `check_connection`.
+Only payloads go to the redaction server, so agents still see termination reasons and search attribute values. They also see failure messages and stack traces, unless your workers encode failures into payloads, though Go workers still send a failed query's error message in plain text.
+
+Each request is a `POST` to the URL, with the target's `namespace` in an `X-Namespace` header. It has no `Authorization` header and none of the tool call's headers. The request and response bodies are the same as a codec server's `/decode`, and the response must have as many payloads as the request, in the same order.
+
+If a request fails, the tool response leaves out its payloads as with `omit`, and `temporal-mcp` logs why. `check_connection` checks the redaction server too.
 
 ## `listen` and `listen_tls`
 

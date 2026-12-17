@@ -97,7 +97,7 @@ These are independent trust relationships:
    payloads are encrypted needs a codec server even without `decode`, or the
    input of runs that agents start is stored unencrypted. To redact payloads
    before agents see them, also set
-   [`payload_redaction_server`](config.md#payloads-and-codecs) with
+   [`payload_redaction_server`](config.md#redaction-servers) with
    `passthrough` or `decode`.
 6. **Create the config and start the server.** The
    [centrally hosted OIDC and mTLS

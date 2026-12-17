@@ -268,7 +268,7 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 	payloads := newRenderer(t, cfg, slog.New(slog.DiscardHandler))
 	beat := `[{"handling":"passthrough","value":"beat"}]`
 
-	// want is [encoded_attributes, last_heartbeat_details].
+	// want is [message, stack_trace, encoded_attributes, last_heartbeat_details].
 	tests := []struct {
 		name string
 		in   *failurepb.Failure
@@ -277,24 +277,26 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 		{
 			name: "encoded attributes",
 			in: &failurepb.Failure{
+				Message:           "secret message",
+				StackTrace:        "secret stack trace",
 				EncodedAttributes: encoded,
 				FailureInfo:       &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "T"}},
 			},
-			want: `[{"handling":"passthrough","value":"secret"},[]]`,
+			want: `["Encoded failure","",{"handling":"passthrough","value":"secret"},[]]`,
 		},
 		{
 			name: "timeout",
 			in: &failurepb.Failure{
 				FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{LastHeartbeatDetails: heartbeat}},
 			},
-			want: `[null,` + beat + `]`,
+			want: `["","",null,` + beat + `]`,
 		},
 		{
 			name: "reset workflow",
 			in: &failurepb.Failure{
 				FailureInfo: &failurepb.Failure_ResetWorkflowFailureInfo{ResetWorkflowFailureInfo: &failurepb.ResetWorkflowFailureInfo{LastHeartbeatDetails: heartbeat}},
 			},
-			want: `[null,` + beat + `]`,
+			want: `["","",null,` + beat + `]`,
 		},
 	}
 	for _, tt := range tests {
@@ -304,8 +306,8 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 			if err := batch.Render(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if b, err := json.Marshal([]any{got.EncodedAttributes, got.LastHeartbeatDetails}); err != nil || string(b) != tt.want {
-				t.Errorf("[encoded_attributes, last_heartbeat_details] = %s (%v), want %s", b, err, tt.want)
+			if b, err := json.Marshal([]any{got.Message, got.StackTrace, got.EncodedAttributes, got.LastHeartbeatDetails}); err != nil || string(b) != tt.want {
+				t.Errorf("[message, stack_trace, encoded_attributes, last_heartbeat_details] = %s (%v), want %s", b, err, tt.want)
 			}
 		})
 	}
@@ -2461,17 +2463,17 @@ func TestToolsOnDevServer(t *testing.T) {
 				}))
 			}
 			markers := h[enumspb.EVENT_TYPE_MARKER_RECORDED]
-			wantMarkers := func(unavailable any) map[string]any {
+			wantMarkers := func(message string, unavailable any) map[string]any {
 				return map[string]any{
 					"names":        list(map[string]any{"name": "LocalActivity", "count": 2.0, "failed": 1.0, "last_event_id": id(markers[1])}),
-					"unsuccessful": list(map[string]any{"name": "LocalActivity", "message": "entry rejected", "event_id": id(markers[0]), "message_unavailable": unavailable}),
+					"unsuccessful": list(map[string]any{"name": "LocalActivity", "message": message, "event_id": id(markers[0]), "message_unavailable": unavailable}),
 				}
 			}
 			check(t, got, map[string]any{
 				"workflow_id": "summarized",
 				"run_id":      run.GetRunID(),
 				"activities":  wantActivities("entry rejected", nil),
-				"markers":     wantMarkers(nil),
+				"markers":     wantMarkers("entry rejected", nil),
 				"child_workflows": map[string]any{
 					"types": list(child("waitForSignal", map[string]any{"completed": 1.0}), child("rejectWithDetails", map[string]any{"failed": 1.0})),
 					"unsuccessful": list(map[string]any{
@@ -2518,10 +2520,13 @@ func TestToolsOnDevServer(t *testing.T) {
 				t.Run(target, func(t *testing.T) {
 					check(t, summarize(t, map[string]any{"target": target, "workflow_id": "summarized"}), map[string]any{
 						"activities": wantActivities("Encoded failure", reason),
-						// The Go SDK records a local activity's failure with its message decoded beside the encoded attributes.
-						"markers": wantMarkers(reason),
-						"updates": wantUpdates(h, "Encoded failure", reason),
+						"markers":    wantMarkers("Encoded failure", reason),
+						"updates":    wantUpdates(h, "Encoded failure", reason),
 					})
+					marker := historyEvents(callTool(t, "get_workflow_history", map[string]any{"target": target, "workflow_id": "summarized", "order": "newest_first", "event_range": map[string]any{"first": id(markers[0]), "last": id(markers[0])}}))[0]
+					if f := attributes(marker)["failure"].(map[string]any); f["message"] != "Encoded failure" || f["stack_trace"] != "" {
+						t.Errorf("local activity marker's failure has message %#v and stack_trace %#v, want Encoded failure and an empty stack_trace", f["message"], f["stack_trace"])
+					}
 				})
 			}
 		})

@@ -311,7 +311,8 @@ func (e *ending) fail(f *failurepb.Failure, eventID int64) {
 }
 
 func newFailureMessage(f *failurepb.Failure, eventID int64) failureMessage {
-	return failureMessage{Message: f.GetMessage(), EventID: eventID, encoded: f.GetEncodedAttributes()}
+	message, _ := messageAndStackTrace(f)
+	return failureMessage{Message: message, EventID: eventID, encoded: f.GetEncodedAttributes()}
 }
 
 func (s *summarizer) add(e *historypb.HistoryEvent) error {
@@ -628,11 +629,9 @@ func cutList[T any](items []T, cuts *listCuts, types ...enumspb.EventType) summa
 	return l
 }
 
-// decodeMessages replaces the message of each failureMessage in summary whose attributes the SDK encoded with the
-// message in those attributes when the target's payload_handling shows them as JSON, and otherwise sets
-// message_unavailable to why it does not. redacted says whether the target has a redaction server, and if it does,
-// attributes shown without a string message get message_unavailable redacted.
-func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySummary, redacted bool) error {
+// decodeMessages sets the message of each failureMessage in summary that has encoded attributes from the attributes
+// the target shows, or message_unavailable to why it can't.
+func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySummary, hasRedactionServer bool) error {
 	fields := map[*failureMessage]*payload.Field{}
 	add := func(f *failureMessage) {
 		if f != nil && f.encoded != nil {
@@ -663,7 +662,7 @@ func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySu
 		switch {
 		case parsed && attributes.Message != nil:
 			f.Message = *attributes.Message
-		case redacted && field.Handling != "omitted":
+		case hasRedactionServer && field.Handling != "omitted":
 			// The redaction server's copy of the attributes has no readable message.
 			f.MessageUnavailable = new("redacted")
 		case parsed:

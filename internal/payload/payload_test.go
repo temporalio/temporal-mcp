@@ -191,7 +191,7 @@ func TestRenderOmits(t *testing.T) {
 }
 
 func TestRenderRedacts(t *testing.T) {
-	// The codec server decodes each payload by wrapping its data in {"decoded": ...}, so that what the redaction server receives shows whether it got decoded or stored data.
+	// The codec wraps each payload's data in {"decoded": ...}, so a redaction request shows whether it got decoded data.
 	codecServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in commonpb.Payloads
 		body, _ := io.ReadAll(r.Body)
@@ -227,12 +227,18 @@ func TestRenderRedacts(t *testing.T) {
 		mu.Lock()
 		requests = append(requests, strings.Join([]string{r.Method, r.URL.Path, r.Header.Get("X-Namespace"), strings.Join(sent, "|")}, " "))
 		mu.Unlock()
+		for _, name := range []string{"Authorization", "X-Tenant-Id"} {
+			if got := r.Header.Values(name); got != nil {
+				t.Errorf("redaction request header %s = %q, want none", name, got)
+			}
+		}
 		b, _ := protojson.Marshal(out)
 		w.Write(b)
 	}))
 	t.Cleanup(redactionServer.Close)
+	t.Setenv("TEMPORAL_MCP_TEST_CODEC_AUTHORIZATION", "Bearer codec-token")
 	r, err := NewRenderer(&config.Config{
-		Codecs: map[string]config.Codec{"c": {Endpoint: codecServer.URL}},
+		Codecs: map[string]config.Codec{"c": {Endpoint: codecServer.URL, AuthorizationHeader: &config.Secret{Env: "TEMPORAL_MCP_TEST_CODEC_AUTHORIZATION"}, PassthroughHeaders: []config.PassthroughHeader{{Name: "X-Tenant-Id"}}}},
 		Targets: []config.Target{
 			{Name: "passthrough", Namespace: "payments.abc12", TargetSettings: config.TargetSettings{PayloadHandling: config.PayloadPassthrough, PayloadRedactionServer: redactionServer.URL + "/redact"}},
 			{Name: "decode", Namespace: "payments.abc12", TargetSettings: config.TargetSettings{PayloadHandling: config.PayloadDecode, Codec: "c", PayloadRedactionServer: redactionServer.URL + "/redact"}},
@@ -258,14 +264,18 @@ func TestRenderRedacts(t *testing.T) {
 			request: `POST /redact payments.abc12 {"decoded":{"card":"4242"}}|{"decoded":"cut"}`,
 		},
 	}
+	ctx := WithRequestHeader(t.Context(), http.Header{"X-Tenant-Id": {"tenant-7f3a"}})
 	for _, tt := range tests {
-		got, err := render(t, t.Context(), r.Batch(tt.target), payload("json/plain", `{"card":"4242"}`), payload("json/plain", `{"truncated":`), payload("json/plain", `"cut"`))
+		got, err := render(t, ctx, r.Batch(tt.target), payload("json/plain", `{"card":"4242"}`), payload("json/plain", `{"truncated":`), payload("json/plain", `"cut"`))
 		if got != tt.want || err != nil {
 			t.Errorf("%s: fields = %s, err %v\nwant %s and no error", tt.target, got, err, tt.want)
 		}
+		if _, err := r.Encode(ctx, tt.target, []json.RawMessage{json.RawMessage(`{"card":"4242"}`)}); err != nil {
+			t.Errorf("%s: Encode: %v", tt.target, err)
+		}
 		mu.Lock()
 		if len(requests) != 1 || requests[0] != tt.request {
-			t.Errorf("%s: redaction requests = %q, want one: %q", tt.target, requests, tt.request)
+			t.Errorf("%s: redaction requests of Render and Encode = %q, want Render's one: %q", tt.target, requests, tt.request)
 		}
 		requests = nil
 		mu.Unlock()

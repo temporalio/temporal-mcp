@@ -218,6 +218,26 @@ func addTools(s *toolServer) []string {
 	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[listSearchAttributesInput, envelope[searchAttributeList]] {
 		return listSearchAttributes(sn.cfg, sn.clients, sn.names)
 	})), addTool(s, &mcp.Tool{
+		Name:        "search_schedules",
+		Description: fmt.Sprintf("Search a target's schedules with a Visibility query (every schedule without one) and return a page of them, at most page_size and never more than %d. Each has the workflow type it starts, whether it is paused, its notes, its next action time, its latest action and how many of its last 5 actions have each status. For the next page, call next_call's tool with its arguments unchanged.", maxPageSize),
+		Annotations: readOnlyAnnotations,
+		InputSchema: searchSchedulesInputSchema(),
+	}, []string{
+		workflowservice.WorkflowService_ListSchedules_FullMethodName,
+		workflowservice.WorkflowService_ListWorkflowExecutions_FullMethodName,
+	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[searchSchedulesInput, envelope[scheduleSearch]] {
+		return searchSchedules(sn.cfg, sn.clients)
+	})), addTool(s, &mcp.Tool{
+		Name:        "get_schedules",
+		Description: fmt.Sprintf("Get up to %d schedules, each with spec, when it starts runs; action, the workflow it starts; policies; state, such as whether it is paused; and info, what it has done and will do. result has an entry for each ID in schedule_ids, in the order given. An ID that the Temporal server reports not found or invalid gets an error in its entry and no schedule, while the other entries are unaffected. Any other error reading a schedule fails the whole call, and its message starts with the schedule's path, such as schedule_ids[3].", maxListItems),
+		Annotations: readOnlyAnnotations,
+		InputSchema: getSchedulesInputSchema(),
+	}, []string{
+		workflowservice.WorkflowService_DescribeSchedule_FullMethodName,
+		workflowservice.WorkflowService_ListWorkflowExecutions_FullMethodName,
+	}, pinned(func(sn *snapshot) mcp.ToolHandlerFor[getSchedulesInput, envelope[[]scheduleEntry]] {
+		return getSchedules(sn.cfg, sn.clients, sn.payloads)
+	})), addTool(s, &mcp.Tool{
 		Name:        "list_startable_workflows",
 		Description: "List the workflows you can start on a target with start_workflow: each one's type, the task queue its runs start on, and, if whoever runs this server gives them, a description and input_schema, a JSON Schema for each of the workflow's arguments in order. This server does not check start_workflow's input against input_schema.",
 		Annotations: readOnlyAnnotations,

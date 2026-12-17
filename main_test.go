@@ -411,7 +411,7 @@ func TestExitsWithoutServing(t *testing.T) {
 	unknownTool := writeConfig("listen: 127.0.0.1:0\ntargets:\n  - {name: a, description: x, address: \"a:7233\", namespace: default}\n" +
 		"auth:\n  resource: https://mcp.example.com/mcp\n  issuer: https://idp.example.com\n  audience: operator\n  required_scopes: [temporal.read]\n" +
 		"authorization:\n  profiles: {p: {tools: [get_workflows, terminate_workflow], targets: [a]}, q: {tools_deny: [terminate_workflow], targets: [a]},\n" +
-		"    r: {tools_deny: [list_available_targets, check_connection, get_workflows, get_workflow_history, get_workflow_history_summary, query_workflow, get_task_queues, search_workflows, count_workflows, list_search_attributes], targets: [a]}}\n  rules: [{claim_name: sub, claim_value: alice, profile: p}]\n")
+		"    r: {tools_deny: [list_available_targets, check_connection, get_workflows, get_workflow_history, get_workflow_history_summary, query_workflow, get_task_queues, search_workflows, count_workflows, list_search_attributes, search_schedules, get_schedules], targets: [a]}}\n  rules: [{claim_name: sub, claim_value: alice, profile: p}]\n")
 	workflows := writeConfig("listen: 127.0.0.1:0\ntargets:\n  - {name: a, description: x, address: \"a:7233\", namespace: default, workflows: [{type: W, task_queue: q}]}\n" +
 		"auth:\n  resource: https://mcp.example.com/mcp\n  issuer: https://idp.example.com\n  audience: operator\n  required_scopes: [temporal.read]\n" +
 		"authorization:\n  profiles: {s: {tools: [start_workflow], targets: [a]}, w: {tools: [get_workflows], workflows: [W], targets: [a]}, d: {workflows: [W], targets: [a]},\n" +

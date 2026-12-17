@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/operatorservice/v1"
+	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
@@ -92,9 +93,9 @@ auth:
 authorization:
   profiles:
     oncall: {tools: [list_available_targets, check_connection], targets: [payments-prod]}
-    dev: {tools: [list_available_targets, get_workflows, search_workflows, count_workflows, list_search_attributes], targets: [payments-staging]}
+    dev: {tools: [list_available_targets, get_workflows, search_workflows, count_workflows, list_search_attributes, search_schedules], targets: [payments-staging]}
     orders: {tools: [get_workflows], targets: [orders-prod]}
-    search: {tools: [search_workflows, count_workflows], targets: [payments-staging]}
+    search: {tools: [search_workflows, count_workflows, search_schedules], targets: [payments-staging]}
     all: {targets: [payments-staging], allow_writes: true}
     no-history: {tools_deny: [get_workflow_history], targets: [payments-staging]}
   rules:
@@ -178,19 +179,19 @@ authorization:
 		{
 			name:    "two profiles",
 			token:   sign(map[string]any{"cognito:groups": []any{"other", "temporal-oncall"}, "https://acme.example/roles": []any{"Temporal.Dev"}}),
-			tools:   []string{"check_connection", "count_workflows", "get_workflows", "list_available_targets", "list_search_attributes", "search_workflows"},
+			tools:   []string{"check_connection", "count_workflows", "get_workflows", "list_available_targets", "list_search_attributes", "search_schedules", "search_workflows"},
 			targets: []string{"payments-prod", "payments-staging"},
 		},
 		{
 			name:    "one profile",
 			token:   sign(map[string]any{"https://acme.example/roles": []any{"Temporal.Dev"}}),
-			tools:   []string{"count_workflows", "get_workflows", "list_available_targets", "list_search_attributes", "search_workflows"},
+			tools:   []string{"count_workflows", "get_workflows", "list_available_targets", "list_search_attributes", "search_schedules", "search_workflows"},
 			targets: []string{"payments-staging"},
 		},
 		{
 			name:    "target granted only through another tool",
 			token:   sign(map[string]any{"https://acme.example/roles": []any{"Temporal.Dev", "Temporal.Orders"}}),
-			tools:   []string{"count_workflows", "get_workflows", "list_available_targets", "list_search_attributes", "search_workflows"},
+			tools:   []string{"count_workflows", "get_workflows", "list_available_targets", "list_search_attributes", "search_schedules", "search_workflows"},
 			targets: []string{"payments-staging", "orders-prod"},
 		},
 		{
@@ -242,13 +243,13 @@ authorization:
 		{
 			name:    "profile without tools or tools_deny, even with allow_writes",
 			token:   sign(map[string]any{"https://acme.example/roles": []any{"Temporal.All"}}),
-			tools:   []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_workflows"},
+			tools:   []string{"check_connection", "count_workflows", "get_schedules", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_schedules", "search_workflows"},
 			targets: []string{"payments-staging"},
 		},
 		{
 			name:    "profile with tools_deny",
 			token:   sign(map[string]any{"https://acme.example/roles": []any{"Temporal.NoHistory"}}),
-			tools:   []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_workflows"},
+			tools:   []string{"check_connection", "count_workflows", "get_schedules", "get_task_queues", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_schedules", "search_workflows"},
 			targets: []string{"payments-staging"},
 		},
 	}
@@ -307,13 +308,40 @@ authorization:
 			if msg, _ := got["message"].(string); got["code"] != "invalid_argument" || !strings.Contains(msg, `"status", "customerId"`) || strings.Contains(msg, "list_search_attributes") != mayList {
 				t.Errorf("%s: error = %#v, want invalid_argument naming status and customerId, pointing to list_search_attributes: %v", role, got, mayList)
 			}
-			for _, tool := range []string{"search_workflows", "count_workflows"} {
-				res, _ := call(t, session, tool, map[string]any{"target": "payments-staging", "query": "NoSuchAttribute = 'x'"})
+			for _, tt := range []struct {
+				tool  string
+				hints bool
+			}{{"search_workflows", mayList}, {"count_workflows", mayList}, {"search_schedules", false}} {
+				res, _ := call(t, session, tt.tool, map[string]any{"target": "payments-staging", "query": "NoSuchAttribute = 'x'"})
 				got := errorContent(t, res)
-				if msg, _ := got["message"].(string); got["code"] != "invalid_query" || strings.Contains(msg, "list_search_attributes") != mayList {
-					t.Errorf("%s: %s error = %#v, want invalid_query pointing to list_search_attributes: %v", role, tool, got, mayList)
+				if msg, _ := got["message"].(string); got["code"] != "invalid_query" || strings.Contains(msg, "list_search_attributes") != tt.hints {
+					t.Errorf("%s: %s error = %#v, want invalid_query pointing to list_search_attributes: %v", role, tt.tool, got, tt.hints)
 				}
 			}
+		}
+	})
+
+	t.Run("schedule run statuses Visibility refuses", func(t *testing.T) {
+		session := connectAs(t, sign(map[string]any{"https://acme.example/roles": []any{"Temporal.All"}}))
+		res, _ := call(t, session, "get_schedules", map[string]any{"target": "payments-staging", "schedule_ids": []any{"busy", "s"}})
+		var out envelope[[]scheduleEntry]
+		if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &out); err != nil {
+			t.Fatal(err)
+		}
+		var statuses []string
+		for _, e := range out.Result {
+			if e.Schedule != nil {
+				for _, a := range e.Schedule.Info.RecentActions {
+					statuses = append(statuses, a.Status)
+				}
+			}
+		}
+		if !slices.Equal(statuses, []string{"Unknown", "Unknown"}) {
+			t.Errorf("get_schedules while Visibility rate limits = %s, want both schedules with every status Unknown", res.Content[0].(*mcp.TextContent).Text)
+		}
+		res, _ = call(t, session, "get_schedules", map[string]any{"target": "payments-staging", "schedule_ids": []any{"s"}})
+		if got, want := errorContent(t, res), map[string]any{"code": "invalid_argument", "message": "invalid query", "retryable": false}; !reflect.DeepEqual(got, want) {
+			t.Errorf("error = %#v, want %#v", got, want)
 		}
 	})
 
@@ -338,7 +366,7 @@ authorization:
 		// The reload gives dev start_workflow for A on orders-prod in place of its read-only tools on payments-staging.
 		next, err := config.Parse([]byte(strings.NewReplacer(
 			"namespace: c}", "namespace: c, workflows: [{type: A, task_queue: q}, {type: B, task_queue: q}]}",
-			"dev: {tools: [list_available_targets, get_workflows, search_workflows, count_workflows, list_search_attributes], targets: [payments-staging]}", "dev: {tools: [start_workflow], workflows: [A], targets: [orders-prod], allow_writes: true}",
+			"dev: {tools: [list_available_targets, get_workflows, search_workflows, count_workflows, list_search_attributes, search_schedules], targets: [payments-staging]}", "dev: {tools: [start_workflow], workflows: [A], targets: [orders-prod], allow_writes: true}",
 		).Replace(yaml)), "")
 		if err != nil {
 			t.Fatal(err)
@@ -383,7 +411,7 @@ authorization:
 				data := strings.NewReplacer(
 					"allow_writes: true\n", tt.optIn,
 					"namespace: c}", "namespace: c, workflows: [{type: A, task_queue: q}]}",
-					"dev: {tools: [list_available_targets, get_workflows, search_workflows, count_workflows, list_search_attributes], targets: [payments-staging]}", fmt.Sprintf("dev: {tools: [get_workflows, start_workflow], workflows: [A], targets: [orders-prod], allow_writes: %t}", tt.profile),
+					"dev: {tools: [list_available_targets, get_workflows, search_workflows, count_workflows, list_search_attributes, search_schedules], targets: [payments-staging]}", fmt.Sprintf("dev: {tools: [get_workflows, start_workflow], workflows: [A], targets: [orders-prod], allow_writes: %t}", tt.profile),
 				).Replace(yaml)
 				cfg, err := config.Parse([]byte(data), "")
 				if err != nil {
@@ -455,15 +483,28 @@ func (fakeOperatorService) ListSearchAttributes(context.Context, *operatorservic
 	return &operatorservice.ListSearchAttributesResponse{CustomAttributes: map[string]enums.IndexedValueType{"CustomerId": enums.INDEXED_VALUE_TYPE_KEYWORD}}, nil
 }
 
-// invalidQueryService rejects every Visibility query, as Temporal rejects one that names an unknown search attribute.
+// invalidQueryService rejects every Visibility query, as Temporal rejects one that names an unknown search attribute, or
+// rate limits one that names workflow busy, and describes each schedule as having started a run of its own ID.
 type invalidQueryService struct{ fakeWorkflowService }
 
-func (invalidQueryService) ListWorkflowExecutions(context.Context, *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+func (invalidQueryService) ListWorkflowExecutions(_ context.Context, req *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+	if strings.Contains(req.GetQuery(), "'busy'") {
+		return nil, status.Error(codes.ResourceExhausted, "rate limited")
+	}
 	return nil, status.Error(codes.InvalidArgument, "invalid query")
 }
 
 func (invalidQueryService) CountWorkflowExecutions(context.Context, *workflowservice.CountWorkflowExecutionsRequest) (*workflowservice.CountWorkflowExecutionsResponse, error) {
 	return nil, status.Error(codes.InvalidArgument, "invalid query")
+}
+
+func (invalidQueryService) ListSchedules(context.Context, *workflowservice.ListSchedulesRequest) (*workflowservice.ListSchedulesResponse, error) {
+	return nil, status.Error(codes.InvalidArgument, "invalid query")
+}
+
+func (invalidQueryService) DescribeSchedule(_ context.Context, req *workflowservice.DescribeScheduleRequest) (*workflowservice.DescribeScheduleResponse, error) {
+	run := &common.WorkflowExecution{WorkflowId: req.GetScheduleId(), RunId: "r"}
+	return &workflowservice.DescribeScheduleResponse{Info: &schedulepb.ScheduleInfo{RecentActions: []*schedulepb.ScheduleActionResult{{StartWorkflowResult: run}}}}, nil
 }
 
 func TestNoAuthRequiresAllowWrites(t *testing.T) {
@@ -486,7 +527,7 @@ func TestNoAuthRequiresAllowWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := connectTo(t, NewMux(s.Server, cfg, logger), http.DefaultTransport)
-	readTools := []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_workflows"}
+	readTools := []string{"check_connection", "count_workflows", "get_schedules", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_schedules", "search_workflows"}
 	for _, tt := range []struct {
 		flags      string
 		wantWrites bool

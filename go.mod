@@ -9,7 +9,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.8.1-0.20260914075210-e40f35d137b7
 	github.com/nexus-rpc/sdk-go v0.8.0
-	go.temporal.io/api v1.64.3
+	go.temporal.io/api v1.64.4
 	go.temporal.io/cloud-sdk v0.24.0
 	go.temporal.io/sdk v1.52.0
 	go.temporal.io/server v1.32.2

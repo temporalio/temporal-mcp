@@ -467,7 +467,12 @@ func continueOnce(ctx workflow.Context, continued bool) (bool, error) {
 }
 
 func waitForSignal(ctx workflow.Context) error {
-	if err := workflow.SetQueryHandler(ctx, "greeting", func(greeting, name string) (string, error) { return greeting + ", " + name, nil }); err != nil {
+	if err := workflow.SetQueryHandler(ctx, "greeting", func(greeting, name string) (string, error) {
+		if name == "" {
+			return "", temporal.NewApplicationError("greeting needs a name", "MissingName")
+		}
+		return greeting + ", " + name, nil
+	}); err != nil {
 		return err
 	}
 	workflow.GetSignalChannel(ctx, "release").Receive(ctx, nil)
@@ -676,6 +681,29 @@ func TestToolsOnDevServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(w.Stop)
+
+	ec, err := client.NewClientFromExisting(c, client.Options{DataConverter: encoded.DataConverter, FailureConverter: temporal.NewDefaultFailureConverter(temporal.DefaultFailureConverterOptions{DataConverter: encoded.DataConverter, EncodeCommonAttributes: true})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ec.Close)
+	service := nexus.NewService("summarized")
+	if err := service.Register(rejectOperation); err != nil {
+		t.Fatal(err)
+	}
+	sw := worker.New(ec, "summarized", worker.Options{})
+	sw.RegisterWorkflow(summarized)
+	sw.RegisterWorkflow(rejectWithDetails)
+	sw.RegisterWorkflow(rejectRequest)
+	sw.RegisterWorkflow(waitForSignal)
+	sw.RegisterWorkflow(cancelHeartbeating)
+	sw.RegisterActivity(rejectEntry)
+	sw.RegisterActivity(heartbeatThenWait)
+	sw.RegisterNexusService(service)
+	if err := sw.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sw.Stop)
 
 	failed, err := fixture.StartFailedOrder(ctx, c)
 	if err != nil {
@@ -2320,28 +2348,6 @@ func TestToolsOnDevServer(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		ec, err := client.NewClientFromExisting(c, client.Options{DataConverter: encoded.DataConverter, FailureConverter: temporal.NewDefaultFailureConverter(temporal.DefaultFailureConverterOptions{DataConverter: encoded.DataConverter, EncodeCommonAttributes: true})})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(ec.Close)
-		service := nexus.NewService("summarized")
-		if err := service.Register(rejectOperation); err != nil {
-			t.Fatal(err)
-		}
-		sw := worker.New(ec, "summarized", worker.Options{})
-		sw.RegisterWorkflow(summarized)
-		sw.RegisterWorkflow(rejectWithDetails)
-		sw.RegisterWorkflow(rejectRequest)
-		sw.RegisterWorkflow(waitForSignal)
-		sw.RegisterWorkflow(cancelHeartbeating)
-		sw.RegisterActivity(rejectEntry)
-		sw.RegisterActivity(heartbeatThenWait)
-		sw.RegisterNexusService(service)
-		if err := sw.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(sw.Stop)
 		run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "summarized", TaskQueue: "summarized"}, summarized)
 		if err != nil {
 			t.Fatal(err)
@@ -2645,6 +2651,13 @@ func TestToolsOnDevServer(t *testing.T) {
 		if _, err := c.WorkflowService().PauseWorkflowExecution(ctx, &workflowservice.PauseWorkflowExecutionRequest{Namespace: "default", WorkflowId: "query-paused", RequestId: "query-paused"}); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "query-encoded", TaskQueue: "summarized"}, waitForSignal); err != nil {
+			t.Fatal(err)
+		}
+		// While the run has a pending workflow task, Go workers send a failed query's message with no encoded copy.
+		waitForDescribe(ctx, t, c, "query-encoded", "the first workflow task to complete", func(desc *workflowservice.DescribeWorkflowExecutionResponse) bool {
+			return desc.GetPendingWorkflowTask() == nil
+		})
 		// A deadline shorter than callTimeout ends the wait for a worker sooner.
 		shortDeadline := connect(t, configPath, t.Output(), func(s *toolServer) {
 			s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -2655,21 +2668,30 @@ func TestToolsOnDevServer(t *testing.T) {
 				}
 			})
 		})
+		encodedFailure := map[string]any{"code": "invalid_argument", "message": "Encoded failure", "retryable": false}
+		// Without input, greeting fails, and only the worker's plain message adds "(type: MissingName, retryable: true)".
+		missingName := map[string]any{"code": "invalid_argument", "message": "greeting needs a name", "retryable": false}
 		for _, tt := range []struct {
-			session               *mcp.ClientSession
-			workflowID, queryType string
-			want                  map[string]any
+			session                       *mcp.ClientSession
+			target, workflowID, queryType string
+			want                          map[string]any
 		}{
-			{session, "order-child", "no_such_query", map[string]any{"code": "invalid_argument", "message": "unknown queryType no_such_query. KnownQueryTypes=[__stack_trace __open_sessions __temporal_workflow_metadata greeting]", "retryable": false}},
-			{session, "query-paused", "__stack_trace", map[string]any{"code": "failed_precondition", "message": "the Temporal server rejected the query because the workflow run's status is Paused", "retryable": false}},
-			{shortDeadline, "order-unpolled", "__stack_trace", map[string]any{"code": "timeout", "message": "timed out waiting for the Temporal server", "retryable": true}},
+			{session, "dev-omit", "order-child", "no_such_query", map[string]any{"code": "invalid_argument", "message": "unknown queryType no_such_query. KnownQueryTypes=[__stack_trace __open_sessions __temporal_workflow_metadata greeting]", "retryable": false}},
+			{session, "dev", "query-encoded", "greeting", missingName},
+			{session, "dev-omit", "query-encoded", "greeting", encodedFailure},
+			{session, "dev-passthrough", "query-encoded", "greeting", encodedFailure},
+			{session, "dev-unauthorized", "query-encoded", "greeting", encodedFailure},
+			{session, "dev-unredacted", "query-encoded", "greeting", encodedFailure},
+			{session, "dev-redacted", "query-encoded", "greeting", encodedFailure},
+			{session, "dev", "query-paused", "__stack_trace", map[string]any{"code": "failed_precondition", "message": "the Temporal server rejected the query because the workflow run's status is Paused", "retryable": false}},
+			{shortDeadline, "dev", "order-unpolled", "__stack_trace", map[string]any{"code": "timeout", "message": "timed out waiting for the Temporal server", "retryable": true}},
 		} {
-			res, err := tt.session.CallTool(ctx, &mcp.CallToolParams{Name: "query_workflow", Arguments: map[string]any{"target": "dev", "workflow_id": tt.workflowID, "query_type": tt.queryType}})
+			res, err := tt.session.CallTool(ctx, &mcp.CallToolParams{Name: "query_workflow", Arguments: map[string]any{"target": tt.target, "workflow_id": tt.workflowID, "query_type": tt.queryType}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got := errorContent(t, res); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("%s on %s: error = %#v, want %#v", tt.queryType, tt.workflowID, got, tt.want)
+				t.Errorf("%s on %s at %s: error = %#v, want %#v", tt.queryType, tt.workflowID, tt.target, got, tt.want)
 			}
 		}
 	})

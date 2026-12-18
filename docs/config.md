@@ -118,7 +118,7 @@ Don't use the **Generate API Key** button on a namespace's page. It issues a key
 
 Payloads are your application's data in Temporal, such as workflow inputs and results, memos, heartbeat details and failure details. Each target's `payload_handling` says how tool responses show them:
 
-- `omit` leaves out each payload's data and shows only its encoding and size, so agents can tell what's there without reading it. Only payloads are hidden, so agents still see termination reasons and search attribute values. They also see failure messages and stack traces, unless your workers encode failures into payloads, though Go workers still send a failed query's error message in plain text.
+- `omit` leaves out each payload's data and shows only its encoding and size, so agents can tell what's there without reading it. Only payloads are hidden, so agents still see termination reasons and search attribute values. They also see failure messages and stack traces unless your workers encode failures into payloads. Even then, a failed query's error message can reach agents in plain text. Java workers always send it that way, with the stack trace. Go workers do when the query arrives while the run has a pending workflow task. They also do once the workflow's code has panicked, and then the message is `Workflow panic:` followed by the panic value.
 - `passthrough` shows payloads as Temporal stores them. JSON payloads, such as those from the SDKs' default data converter, show up as JSON. Other payloads show up in base64, and agents can't read them if your application encrypts or compresses them.
 - `decode` has the target's codec server decode payloads, then shows them as `passthrough` does. If the request to the codec server fails, or it returns invalid JSON, those payloads are left out just like with `omit`, and the server logs why.
 
@@ -137,7 +137,7 @@ Agents can check the connection to a target's codec server with `check_connectio
 
 When you set a target's `payload_redaction_server`, `temporal-mcp` sends the payloads in each tool response to that URL in one request, and agents see what it returns instead. The server at that URL is your redaction server, and it can mask or remove any data in the payloads that agents shouldn't read.
 
-Only payloads go to the redaction server, so agents still see termination reasons and search attribute values. They also see failure messages and stack traces, unless your workers encode failures into payloads, though Go workers still send a failed query's error message in plain text.
+Only payloads go to the redaction server, so agents still see termination reasons and search attribute values. They also see failure messages and stack traces unless your workers encode failures into payloads. Even then, a failed query's error message can reach agents in plain text. Java workers always send it that way, with the stack trace. Go workers do when the query arrives while the run has a pending workflow task. They also do once the workflow's code has panicked, and then the message is `Workflow panic:` followed by the panic value.
 
 Each request is a `POST` to the URL, with the target's `namespace` in an `X-Namespace` header. It has no `Authorization` header and none of the tool call's headers. The request and response bodies are the same as a codec server's `/decode`, and the response must have as many payloads as the request, in the same order.
 

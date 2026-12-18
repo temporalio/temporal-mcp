@@ -4,11 +4,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	commonpb "go.temporal.io/api/common/v1"
 	querypb "go.temporal.io/api/query/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
 
@@ -43,6 +45,18 @@ func queryWorkflow(cfg *config.Config, clients *temporal.Clients, payloads *payl
 			}, opts...)
 		})
 		if err != nil {
+			var te *toolError
+			var qf *serviceerror.QueryFailed
+			if errors.As(err, &te) && errors.As(te.cause, &qf) && qf.Failure.GetEncodedAttributes() != nil {
+				f := newFailureMessage(qf.Failure, 0)
+				batch := payloads.Batch(t.Name)
+				field := batch.Add(f.encoded)
+				if err := batch.Render(ctx); err != nil {
+					return nil, none, err
+				}
+				f.setMessage(field, t.PayloadRedactionServer != "")
+				te.Message = f.Message
+			}
 			return nil, none, err
 		}
 		if rejected := resp.GetQueryRejected(); rejected != nil {

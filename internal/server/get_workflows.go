@@ -22,9 +22,11 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
@@ -35,7 +37,7 @@ import (
 
 const callTimeout = 10 * time.Second
 
-// The waits before each retry of an unavailable server: 1.4s in all, which spans the first reconnect attempts of the Temporal and Cloud Ops clients and still reports a server that stays down well inside callTimeout.
+// The waits before each retry of an unavailable server: 1.4s in all, which spans the first reconnect attempts of the Temporal and Cloud Ops clients and still reports a server that stays down well inside callTimeout. The first also starts the throttling backoff.
 var retryDelays = []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond}
 
 type getWorkflowsInput struct {
@@ -282,31 +284,64 @@ func callTemporal[Resp any](ctx context.Context, t *config.Target, rpc func(cont
 	return callServer(ctx, t, temporalServer, rpc)
 }
 
-// callServer waits for one of the maxConcurrentCalls seats that all callers and targets share, then, within the timeout of a Temporal call, calls server for target t, retrying a few times while server is unavailable, and returns its failure as a tool error that names server.
+// callServer waits for one of the maxConcurrentCalls seats that all callers and targets share, then, within the timeout of a Temporal call, calls server for target t, retrying a few times while server is unavailable and for as long as it throttles the call, and returns its failure as a tool error that names server. Between attempts it gives its seat back and waits for one again, so a call waiting to retry holds no seat.
 func callServer[Resp any](ctx context.Context, t *config.Target, server string, rpc func(context.Context, ...grpc.CallOption) (Resp, error)) (Resp, error) {
 	release, err := serverSeats.take(ctx)
 	if err != nil {
 		var none Resp
 		return none, temporalError(err, t, &peer.Peer{}, server)
 	}
-	defer release()
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
-	for attempt := 0; ; attempt++ {
+	failures := map[codes.Code]int{}
+	for {
 		var p peer.Peer
-		resp, err := rpc(ctx, grpc.Peer(&p))
+		resp, err := func() (Resp, error) {
+			defer release()
+			return rpc(ctx, grpc.Peer(&p))
+		}()
 		if err == nil {
 			return resp, nil
 		}
-		if attempt < len(retryDelays) && serviceerror.ToStatus(err).Code() == codes.Unavailable {
+		st := serviceerror.ToStatus(err)
+		wait, retry := retryWait(st, failures[st.Code()])
+		failures[st.Code()]++
+		if deadline, _ := ctx.Deadline(); retry && time.Until(deadline) > wait {
 			select {
-			case <-time.After(retryDelays[attempt]):
-				continue
+			case <-time.After(wait):
+				if release, _ = serverSeats.take(ctx); release != nil {
+					continue
+				}
 			case <-ctx.Done():
 			}
 		}
 		return resp, temporalError(err, t, &p, server)
 	}
+}
+
+// retryWait returns how long to wait before retrying a call that failed with st, having failed with st's code failures
+// times before, and whether to retry it: retryDelays while the server is unavailable, and while it throttles the call, a
+// wait that doubles each time, or the delay the server asks for if longer. A message too large for gRPC would fail
+// again, so it is not retried.
+func retryWait(st *status.Status, failures int) (time.Duration, bool) {
+	switch st.Code() {
+	case codes.Unavailable:
+		if failures < len(retryDelays) {
+			return retryDelays[failures], true
+		}
+	case codes.ResourceExhausted:
+		if strings.Contains(st.Message(), "larger than max") || strings.Contains(st.Message(), "message too large") {
+			return 0, false
+		}
+		wait := retryDelays[0] << failures
+		for _, d := range st.Details() {
+			if info, ok := d.(*errdetails.RetryInfo); ok {
+				wait = max(wait, info.GetRetryDelay().AsDuration())
+			}
+		}
+		return wait, true
+	}
+	return 0, false
 }
 
 const maxConcurrentCalls = 50

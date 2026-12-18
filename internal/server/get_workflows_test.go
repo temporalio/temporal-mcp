@@ -3080,7 +3080,7 @@ func TestToolsOnDevServer(t *testing.T) {
 			rerun = desc.Info.RecentActions
 			return len(rerun) == 4
 		})
-		// The third run completes and is reset to before its signal, and the fourth is deleted, as the end of the namespace's retention period does.
+		// The third run completes and is reset to before its signal, and the fourth is deleted.
 		reset, deleted := rerun[2].StartWorkflowResult.WorkflowID, rerun[3].StartWorkflowResult.WorkflowID
 		if _, err := c.WorkflowService().DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{Namespace: "default", WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: deleted}}); err != nil {
 			t.Fatal(err)
@@ -3142,10 +3142,10 @@ func TestToolsOnDevServer(t *testing.T) {
 			"schedule_id": "paused-schedule", "workflow_type": "waitForSignal", "paused": true, "notes": "paused for maintenance", "next_action_time": "2099-01-01T00:15:00Z",
 			"latest_action": nil, "recent_action_counts": map[string]any{}, "oldest_action_time": nil,
 		}
-		backfilledRecent := []any{recentOf(rerun[0], "Completed"), recentOf(rerun[1], "Completed"), recentOf(rerun[2], "Terminated"), recentOf(rerun[3], "Unknown")}
+		backfilledRecent := []any{recentOf(rerun[0], "Completed"), recentOf(rerun[1], "Unknown"), recentOf(rerun[2], "Terminated"), recentOf(rerun[3], "Unknown")}
 		backfilledEntry := map[string]any{
 			"schedule_id": "backfilled-schedule", "workflow_type": "waitForSignal", "paused": false, "notes": "", "next_action_time": nil,
-			"latest_action": backfilledRecent[3], "recent_action_counts": map[string]any{"Completed": 2.0, "Terminated": 1.0, "Unknown": 1.0}, "oldest_action_time": at(rerun[0].ActualTime),
+			"latest_action": backfilledRecent[3], "recent_action_counts": map[string]any{"Completed": 1.0, "Terminated": 1.0, "Unknown": 2.0}, "oldest_action_time": at(rerun[0].ActualTime),
 		}
 		retriedAction := retriedRun.Info.RecentActions[0]
 		retriedEntry := map[string]any{

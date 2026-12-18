@@ -321,27 +321,16 @@ authorization:
 		}
 	})
 
-	t.Run("schedule run statuses Visibility refuses", func(t *testing.T) {
+	t.Run("schedule run statuses Visibility throttles or refuses", func(t *testing.T) {
 		session := connectAs(t, sign(map[string]any{"https://acme.example/roles": []any{"Temporal.All"}}))
-		res, _ := call(t, session, "get_schedules", map[string]any{"target": "payments-staging", "schedule_ids": []any{"busy", "s"}})
-		var out envelope[[]scheduleEntry]
-		if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &out); err != nil {
-			t.Fatal(err)
-		}
-		var statuses []string
-		for _, e := range out.Result {
-			if e.Schedule != nil {
-				for _, a := range e.Schedule.Info.RecentActions {
-					statuses = append(statuses, a.Status)
-				}
+		for id, want := range map[string]map[string]any{
+			"swamped": {"code": "rate_limited", "message": "rate limited", "retryable": true},
+			"s":       {"code": "invalid_argument", "message": "invalid query", "retryable": false},
+		} {
+			res, _ := call(t, session, "get_schedules", map[string]any{"target": "payments-staging", "schedule_ids": []any{id}})
+			if got := errorContent(t, res); !reflect.DeepEqual(got, want) {
+				t.Errorf("get_schedules of %s: error = %#v, want %#v", id, got, want)
 			}
-		}
-		if !slices.Equal(statuses, []string{"Unknown", "Unknown"}) {
-			t.Errorf("get_schedules while Visibility rate limits = %s, want both schedules with every status Unknown", res.Content[0].(*mcp.TextContent).Text)
-		}
-		res, _ = call(t, session, "get_schedules", map[string]any{"target": "payments-staging", "schedule_ids": []any{"s"}})
-		if got, want := errorContent(t, res), map[string]any{"code": "invalid_argument", "message": "invalid query", "retryable": false}; !reflect.DeepEqual(got, want) {
-			t.Errorf("error = %#v, want %#v", got, want)
 		}
 	})
 
@@ -483,13 +472,14 @@ func (fakeOperatorService) ListSearchAttributes(context.Context, *operatorservic
 	return &operatorservice.ListSearchAttributesResponse{CustomAttributes: map[string]enums.IndexedValueType{"CustomerId": enums.INDEXED_VALUE_TYPE_KEYWORD}}, nil
 }
 
-// invalidQueryService rejects every Visibility query, as Temporal rejects one that names an unknown search attribute, or
-// rate limits one that names workflow busy, and describes each schedule as having started a run of its own ID.
+// invalidQueryService rejects every Visibility query, as Temporal rejects one that names an unknown search attribute,
+// except that it throttles one naming workflow swamped, asking for a minute's wait; it describes each schedule as having
+// started a run of its own ID.
 type invalidQueryService struct{ fakeWorkflowService }
 
 func (invalidQueryService) ListWorkflowExecutions(_ context.Context, req *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
-	if strings.Contains(req.GetQuery(), "'busy'") {
-		return nil, status.Error(codes.ResourceExhausted, "rate limited")
+	if strings.Contains(req.GetQuery(), "'swamped'") {
+		return nil, throttledFor("rate limited", time.Minute)
 	}
 	return nil, status.Error(codes.InvalidArgument, "invalid query")
 }

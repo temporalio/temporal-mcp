@@ -6,13 +6,13 @@ package server
 import (
 	"cmp"
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -259,70 +259,73 @@ func actionResults(actions []*schedulepb.ScheduleActionResult) []scheduleActionR
 }
 
 // runStatuses sets each run in runs, schedules' recent actions, to the status of the newest Visibility row of its
-// workflow ID that started from it up to that ID's next run in runs; Unknown if none did or Visibility is rate limited.
+// workflow ID, other than a ContinuedAsNew one, that started no earlier than the run's own row and before the own row of
+// that ID's next run in runs; Unknown if there is none, or if either own row is missing.
 func runStatuses(ctx context.Context, t *config.Target, svc workflowservice.WorkflowServiceClient, runs [][]scheduleActionResult) error {
-	began := map[string]map[string]time.Time{}
-	var ids []string
+	listed := map[string][]execution{}
+	var ids, runIDs []string
 	for _, actions := range runs {
 		for _, a := range actions {
 			r := a.StartWorkflowResult
-			if began[r.WorkflowID] == nil {
-				began[r.WorkflowID] = map[string]time.Time{}
+			if listed[r.WorkflowID] == nil {
 				ids = append(ids, queryLiteral(r.WorkflowID))
 			}
-			if a.ActualTime != nil {
-				began[r.WorkflowID][r.RunID] = *a.ActualTime
-			}
+			listed[r.WorkflowID] = append(listed[r.WorkflowID], r)
+			runIDs = append(runIDs, queryLiteral(r.RunID))
 		}
 	}
 	if len(ids) == 0 {
 		return nil
 	}
-	// A run that continued as new never decides a status, so leaving those rows out keeps the result small.
-	query := "WorkflowId IN (" + strings.Join(ids, ", ") + ") AND ExecutionStatus != 'ContinuedAsNew'"
+	// A ContinuedAsNew row never decides a status, so the only ones fetched are the own rows of runs in runs.
+	query := "WorkflowId IN (" + strings.Join(ids, ", ") + ") AND (ExecutionStatus != 'ContinuedAsNew' OR RunId IN (" + strings.Join(runIDs, ", ") + "))"
+	began := map[execution]time.Time{}
 	rows := map[string][]*workflowpb.WorkflowExecutionInfo{}
 	var token []byte
 	for {
 		resp, err := callTemporal(ctx, t, func(ctx context.Context, opts ...grpc.CallOption) (*workflowservice.ListWorkflowExecutionsResponse, error) {
 			return svc.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{Namespace: t.Namespace, NextPageToken: token, Query: query}, opts...)
 		})
-		if te := (*toolError)(nil); errors.As(err, &te) && te.Code == "rate_limited" {
-			clear(rows)
-			break
-		}
 		if err != nil {
 			return err
 		}
 		for _, e := range resp.GetExecutions() {
-			id, run := e.GetExecution().GetWorkflowId(), e.GetExecution().GetRunId()
-			rows[id] = append(rows[id], e)
-			// The schedule records a start just after the run began, so a run's own row, when there is one, is exact.
-			if _, ok := began[id][run]; ok {
-				began[id][run] = e.GetStartTime().AsTime()
+			run := execution{WorkflowID: e.GetExecution().GetWorkflowId(), RunID: e.GetExecution().GetRunId()}
+			began[run] = e.GetStartTime().AsTime()
+			if e.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW {
+				rows[run.WorkflowID] = append(rows[run.WorkflowID], e)
 			}
 		}
 		if token = resp.GetNextPageToken(); len(token) == 0 {
 			break
 		}
 	}
-	statuses := map[string]string{}
-	for id, rs := range rows {
+	statuses := map[execution]string{}
+	for id, order := range listed {
+		rs := rows[id]
 		slices.SortFunc(rs, func(a, b *workflowpb.WorkflowExecutionInfo) int {
 			return a.GetStartTime().AsTime().Compare(b.GetStartTime().AsTime())
 		})
-		for _, r := range rs {
-			var owner string
-			for run, at := range began[id] {
-				if !at.After(r.GetStartTime().AsTime()) && (owner == "" || at.After(began[id][owner])) {
-					owner = run
+		for i, run := range order {
+			from, known := began[run]
+			var until time.Time
+			if i+1 < len(order) {
+				next, ok := began[order[i+1]]
+				until, known = next, known && ok
+			}
+			if !known {
+				continue
+			}
+			for _, r := range rs {
+				if at := r.GetStartTime().AsTime(); !at.Before(from) && (until.IsZero() || at.Before(until)) {
+					statuses[run] = r.GetStatus().String()
 				}
 			}
-			statuses[owner] = r.GetStatus().String()
 		}
 	}
 	for _, actions := range runs {
 		for i := range actions {
-			actions[i].Status = cmp.Or(statuses[actions[i].StartWorkflowResult.RunID], "Unknown")
+			actions[i].Status = cmp.Or(statuses[actions[i].StartWorkflowResult], "Unknown")
 		}
 	}
 	return nil

@@ -103,6 +103,8 @@ docker run -v /path/to/config.yaml:/config.yaml:ro temporal-mcp --config /config
 
 With [`--watch-config`](docs/config.md#--watch-config), mount the config's directory rather than the file, such as `-v /path/to/dir:/config:ro` with `--config /config/config.yaml`, since a file mounted on its own keeps its old contents in the container once an editor replaces it.
 
+A config without `auth` listens only on loopback, which a published port doesn't reach, so [run the container with `--network host`](docs/config.md#listen-and-listen_tls) on Linux.
+
 ## Shutdown
 
 On SIGINT or SIGTERM, `temporal-mcp` stops accepting new requests and waits up to `shutdown_timeout` for the tool calls in progress to finish. With `--stdio`, closing stdin also starts this shutdown, and stdout stays open for the calls' responses:

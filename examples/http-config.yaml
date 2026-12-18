@@ -1,5 +1,6 @@
 # HTTP without auth: only a loopback IP address is allowed in listen, and every
-# caller may use every read-only tool on every target. See docs/config.md.
+# caller may use every read-only tool on every target. For Docker or a VM, see
+# docs/config.md#listen-and-listen_tls on reaching a loopback address.
 listen: 127.0.0.1:8080
 targets:
   - name: payments-staging

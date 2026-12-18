@@ -233,8 +233,11 @@ func getWorkflows(cfg *config.Config, clients *temporal.Clients, payloads *paylo
 			return nil, none, err
 		}
 		batch := payloads.Batch(t.Name)
-		for _, b := range batches {
-			batch.Append(b)
+		for i, b := range batches {
+			// The codec server gets only the payloads the response shows: it may reject the whole request over one it can't decode.
+			if entries[i].Run != nil {
+				batch.Append(b)
+			}
 		}
 		if err := batch.Render(ctx); err != nil {
 			return nil, none, err

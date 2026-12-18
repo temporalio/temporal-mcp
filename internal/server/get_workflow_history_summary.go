@@ -629,8 +629,7 @@ func cutList[T any](items []T, cuts *listCuts, types ...enumspb.EventType) summa
 	return l
 }
 
-// decodeMessages sets the message of each failureMessage in summary that has encoded attributes from the attributes
-// the target shows, or message_unavailable to why it can't.
+// decodeMessages sets the message of each failureMessage in summary that has encoded attributes, as setMessage does.
 func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySummary, hasRedactionServer bool) error {
 	fields := map[*failureMessage]*payload.Field{}
 	add := func(f *failureMessage) {
@@ -654,28 +653,34 @@ func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySu
 		return err
 	}
 	for f, field := range fields {
-		var attributes struct {
-			Message *string `json:"message"`
-		}
-		v, ok := field.Value.(json.RawMessage)
-		parsed := ok && json.Unmarshal(v, &attributes) == nil
-		switch {
-		case parsed && attributes.Message != nil:
-			f.Message = *attributes.Message
-		case hasRedactionServer && field.Handling != "omitted":
-			// The redaction server's copy of the attributes has no readable message.
-			f.MessageUnavailable = new("redacted")
-		case parsed:
-			f.Message = ""
-		case !ok:
-			reason := "decode_failed"
-			if field.Reason != "" {
-				reason = field.Reason
-			} else if field.Handling == "passthrough" {
-				reason = "payload_handling"
-			}
-			f.MessageUnavailable = &reason
-		}
+		f.setMessage(field, hasRedactionServer)
 	}
 	return nil
+}
+
+// setMessage sets f's message from field, its encoded attributes as the target shows them, or message_unavailable to
+// why it can't.
+func (f *failureMessage) setMessage(field *payload.Field, hasRedactionServer bool) {
+	var attributes struct {
+		Message *string `json:"message"`
+	}
+	v, ok := field.Value.(json.RawMessage)
+	parsed := ok && json.Unmarshal(v, &attributes) == nil
+	switch {
+	case parsed && attributes.Message != nil:
+		f.Message = *attributes.Message
+	case hasRedactionServer && field.Handling != "omitted":
+		// The redaction server's copy of the attributes has no readable message.
+		f.MessageUnavailable = new("redacted")
+	case parsed:
+		f.Message = ""
+	case !ok:
+		reason := "decode_failed"
+		if field.Reason != "" {
+			reason = field.Reason
+		} else if field.Handling == "passthrough" {
+			reason = "payload_handling"
+		}
+		f.MessageUnavailable = &reason
+	}
 }

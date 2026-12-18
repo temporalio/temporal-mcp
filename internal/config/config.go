@@ -185,6 +185,10 @@ type tokenExchangeFile struct {
 // TokenExchange makes the server accept access tokens from Temporal Cloud's issuer, checked as Auth's are, against
 // RequiredScopes and with Resource as the audience, and exchange each one for a Temporal token (RFC 8693),
 // authenticating to the issuer as ClientID with a private key JWT (RFC 7523).
+//
+// Unlike the auth section's, RequiredScopes may be empty, since a token's audience already names this server and
+// the caller's Temporal Cloud roles decide what the exchanged token can do. A scope adds a check only when Temporal
+// Cloud issues one for this server.
 type TokenExchange struct {
 	Resource       string   `yaml:"resource"`
 	RequiredScopes []string `yaml:"required_scopes"`
@@ -731,6 +735,9 @@ func (c *Config) validateHTTP() error {
 		if strings.TrimSpace(c.Auth.Audience) == "" {
 			errs = append(errs, errors.New("auth: audience is required"))
 		}
+		if len(c.Auth.RequiredScopes) == 0 {
+			errs = append(errs, errors.New("auth: required_scopes: at least one scope is required; use your API's scope as it appears in the scope or scp claim of a decoded access token"))
+		}
 	}
 	switch {
 	case c.Auth != nil && c.Authorization == nil:
@@ -1099,9 +1106,6 @@ func (a *Auth) validate(label string) []error {
 		if err := validateURL(label+": authorization_server", a.AuthorizationServer, false, false); err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if len(a.RequiredScopes) == 0 {
-		errs = append(errs, fmt.Errorf("%s: required_scopes: at least one scope is required; use your API's scope as it appears in the scope or scp claim of a decoded access token", label))
 	}
 	for _, f := range []struct {
 		name   string

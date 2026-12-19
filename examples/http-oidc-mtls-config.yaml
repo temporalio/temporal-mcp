@@ -36,6 +36,8 @@ authorization:
         - search_workflows
         - count_workflows
         - list_search_attributes
+        - search_schedules
+        - get_schedules
       targets:
         - example-cloud-namespace # Example target name.
 

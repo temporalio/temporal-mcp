@@ -78,8 +78,9 @@ func TestTokenExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The callers are alice, whose Temporal token may read every namespace but billing.acct1, erin, whose token may read
-	// none, and bob, carol, dave and frank, whose exchanges fail: the provider refuses bob's, is unavailable to carol and
-	// rate-limits dave, and refuses frank's after his first 4.
+	// none, and bob, carol, dave, frank and grace, whose exchanges fail: the provider refuses bob's, is unavailable to
+	// carol, rate-limits dave, refuses frank's after his first 4, and rate-limits grace, asking her to retry after 60
+	// seconds the first time and at a date a minute ahead after that.
 	var (
 		mu                              sync.Mutex
 		issuer                          string
@@ -139,6 +140,12 @@ func TestTokenExchange(t *testing.T) {
 		case caller == "carol":
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case caller == "dave":
+			w.WriteHeader(http.StatusTooManyRequests)
+		case caller == "grace" && n == 1:
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case caller == "grace":
+			w.Header().Set("Retry-After", time.Now().Add(time.Minute).UTC().Format(http.TimeFormat))
 			w.WriteHeader(http.StatusTooManyRequests)
 		default:
 			t.Errorf("subject_token = %q, want a caller's access token", subject)
@@ -277,7 +284,7 @@ namespaces:
 	srv := httptest.NewServer(NewMux(s.Server, cfg, logger))
 	t.Cleanup(srv.Close)
 	sessions := map[string]*mcp.ClientSession{}
-	for _, caller := range []string{"alice", "erin", "bob", "carol", "dave", "frank"} {
+	for _, caller := range []string{"alice", "erin", "bob", "carol", "dave", "frank", "grace"} {
 		token := sign(map[string]any{"email": caller + "@acme.example", "aud": "https://mcp.example.com/mcp"})
 		callers[token] = caller
 		if sessions[caller], err = mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", HTTPClient: &http.Client{Transport: bearer(token)}}, nil); err != nil {
@@ -485,7 +492,7 @@ namespaces:
 
 	// erin may list every namespace but read none.
 	cloud.mu.Lock()
-	cloud.err = status.Error(codes.ResourceExhausted, "slow down")
+	cloud.err = throttledFor("slow down", time.Minute)
 	cloud.mu.Unlock()
 	if got, want := errorContent(t, call("erin", "list_available_targets", nil)), map[string]any{"code": "rate_limited", "message": "slow down", "retryable": true}; !reflect.DeepEqual(got, want) {
 		t.Errorf("list_available_targets while GetNamespaces fails = %v, want %v", got, want)
@@ -526,7 +533,7 @@ namespaces:
 	for _, c := range []struct {
 		caller, code string
 		retryable    bool
-	}{{"bob", "permission_denied", false}, {"carol", "temporal_unavailable", true}, {"dave", "rate_limited", true}, {"frank", "permission_denied", false}} {
+	}{{"bob", "permission_denied", false}, {"carol", "temporal_unavailable", true}, {"dave", "rate_limited", true}, {"frank", "permission_denied", false}, {"grace", "rate_limited", true}} {
 		exchangeFailed := map[string]any{"code": c.code, "message": "your access token could not be exchanged for a Temporal token; the cause is in this server's log", "retryable": c.retryable}
 		for _, tc := range []struct {
 			tool string
@@ -540,10 +547,16 @@ namespaces:
 	if got := count("") - calls; got != 0 {
 		t.Errorf("calls whose exchange failed reached Temporal %d times, want none", got)
 	}
-	// alice and erin reuse their Temporal tokens, and an unavailable provider fails each of carol's attempts, which the
-	// tools retry. frank's refusal stops the DescribeNamespace calls still queued, so they send no more exchanges.
+	// alice and erin reuse their Temporal tokens. An unavailable provider fails each of carol's attempts, which the tools
+	// retry, and a rate-limiting one each of dave's, which they retry until the doubling wait would end past
+	// callTimeout. frank's refusal stops the DescribeNamespace calls still queued, so they send no more exchanges. The
+	// provider asks grace to wait past callTimeout, so each of her calls makes one exchange and fails.
+	throttleRetries := 0
+	for spent := time.Duration(0); spent+retryDelays[0]<<throttleRetries < callTimeout; throttleRetries++ {
+		spent += retryDelays[0] << throttleRetries
+	}
 	mu.Lock()
-	if want := map[string]int{"alice": 1, "erin": 1, "bob": 2, "carol": 2 * (1 + len(retryDelays)), "dave": 2, "frank": 4 + 1 + 1}; !reflect.DeepEqual(exchanges, want) {
+	if want := map[string]int{"alice": 1, "erin": 1, "bob": 2, "carol": 2 * (1 + len(retryDelays)), "dave": 2 * (1 + throttleRetries), "frank": 4 + 1 + 1, "grace": 1 + 1}; !reflect.DeepEqual(exchanges, want) {
 		t.Errorf("exchanges of each caller's access token = %v, want %v", exchanges, want)
 	}
 	mu.Unlock()

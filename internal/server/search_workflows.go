@@ -118,7 +118,7 @@ func searchWorkflows(cfg *config.Config, clients *temporal.Clients, names *searc
 			if in.Continuation != "" {
 				return nil, envelope[workflowSearch]{}, continuationError(err, "search_workflows")
 			}
-			return nil, envelope[workflowSearch]{}, queryError(err, cfg, req, t)
+			return nil, envelope[workflowSearch]{}, queryError(err, searchAttributesHint(cfg, req, t, ""))
 		}
 		out := envelope[workflowSearch]{Target: &t.Name, Result: workflowSearch{Workflows: []map[string]any{}}, Complete: len(resp.GetNextPageToken()) == 0}
 		for _, info := range resp.GetExecutions() {
@@ -204,11 +204,11 @@ func workflowRow(info *workflowpb.WorkflowExecutionInfo, fields []string) (map[s
 }
 
 // queryError reports an invalid argument, which the Temporal server gives for a query it cannot run, as invalid_query,
-// pointing to list_search_attributes if the caller of req may use it on t.
-func queryError(err error, cfg *config.Config, req mcp.Request, t *config.Target) error {
+// with hint added to its message.
+func queryError(err error, hint string) error {
 	if te := (*toolError)(nil); errors.As(err, &te) && te.Code == "invalid_argument" {
 		te.Code = "invalid_query"
-		te.Message += searchAttributesHint(cfg, req, t, "")
+		te.Message += hint
 	}
 	return err
 }

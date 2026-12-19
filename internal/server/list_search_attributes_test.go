@@ -225,3 +225,26 @@ func TestListSearchAttributesOnCloud(t *testing.T) {
 		}
 	})
 }
+
+func TestListSearchAttributesOnDevServer(t *testing.T) {
+	d := useDevServer(t)
+	env := d.callTool(t, "list_search_attributes", map[string]any{"target": "dev"})
+	if env["target"] != "dev" || env["complete"] != true {
+		t.Errorf("envelope = %#v, want target dev and complete true", env)
+	}
+	custom := map[string]any{}
+	for _, a := range env["result"].(map[string]any)["search_attributes"].([]any) {
+		attr := a.(map[string]any)
+		switch attr["category"] {
+		case "custom":
+			custom[attr["name"].(string)] = attr["type"]
+		case "system":
+		default:
+			t.Errorf("attribute %#v has an unknown category", attr)
+		}
+	}
+	wantCustom := map[string]any{"OrderId": "Keyword", "SaInt": "Int", "SaDouble": "Double", "SaBool": "Bool", "SaKeyword": "Keyword", "SaText": "Text", "SaDatetime": "Datetime", "SaKeywordList": "KeywordList", "Domain": "Keyword"}
+	if !reflect.DeepEqual(custom, wantCustom) {
+		t.Errorf("custom attributes = %v, want %v", custom, wantCustom)
+	}
+}

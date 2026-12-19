@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -456,5 +457,101 @@ func TestClientCertificate(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("server did not reject the untrusted client certificate")
+	}
+}
+
+func TestCheckConnectionOnDevServer(t *testing.T) {
+	d := useDevServer(t)
+	ctx := d.ctx
+	tests := []struct {
+		target string
+		want   map[string]any
+	}{
+		{
+			target: "LOCAL",
+			want: map[string]any{
+				"target": "dev",
+				"result": map[string]any{"stages": []any{
+					map[string]any{"name": "server", "status": "ok", "reason": nil},
+					map[string]any{"name": "namespace", "status": "ok", "reason": nil},
+					map[string]any{"name": "codec", "status": "ok", "reason": nil},
+					map[string]any{"name": "redaction", "status": "skipped", "reason": "not run because the target has no redaction server"},
+				}},
+				"complete":  true,
+				"next_call": nil,
+			},
+		},
+		{
+			target: "dev-passthrough",
+			want: map[string]any{
+				"target": "dev-passthrough",
+				"result": map[string]any{"stages": []any{
+					map[string]any{"name": "server", "status": "ok", "reason": nil},
+					map[string]any{"name": "namespace", "status": "ok", "reason": nil},
+					map[string]any{"name": "codec", "status": "ok", "reason": nil},
+					map[string]any{"name": "redaction", "status": "skipped", "reason": "not run because the target has no redaction server"},
+				}},
+				"complete":  true,
+				"next_call": nil,
+			},
+		},
+		{
+			target: "down",
+			want: map[string]any{
+				"target": "down",
+				"result": map[string]any{"stages": []any{
+					map[string]any{"name": "server", "status": "failed", "reason": "Unavailable: could not connect to the Temporal server"},
+					map[string]any{"name": "namespace", "status": "skipped", "reason": "not run because the server stage failed"},
+					map[string]any{"name": "codec", "status": "skipped", "reason": "not run because the target has no codec"},
+					map[string]any{"name": "redaction", "status": "skipped", "reason": "not run because the target has no redaction server"},
+				}},
+				"complete":  true,
+				"next_call": nil,
+			},
+		},
+		{
+			target: "misconfigured",
+			want: map[string]any{
+				"target": "misconfigured",
+				"result": map[string]any{"stages": []any{
+					map[string]any{"name": "server", "status": "ok", "reason": nil},
+					map[string]any{"name": "namespace", "status": "failed", "reason": "NotFound: Namespace nosuchns is not found."},
+					map[string]any{"name": "codec", "status": "skipped", "reason": "not run because the target has no codec"},
+					map[string]any{"name": "redaction", "status": "skipped", "reason": "not run because the target has no redaction server"},
+				}},
+				"complete":  true,
+				"next_call": nil,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.target, func(t *testing.T) {
+			res, err := d.session.CallTool(ctx, &mcp.CallToolParams{Name: "check_connection", Arguments: map[string]any{"target": tt.target}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.IsError {
+				t.Fatalf("tool returned an error: %+v", res.Content)
+			}
+			d.validateOutput(t, "check_connection", res)
+			text := res.Content[0].(*mcp.TextContent).Text
+			for _, addr := range d.addresses {
+				if strings.Contains(text, addr) {
+					t.Errorf("result %s contains the address %s", text, addr)
+				}
+			}
+			got := res.StructuredContent.(map[string]any)
+			for _, s := range got["result"].(map[string]any)["stages"].([]any) {
+				stage := s.(map[string]any)
+				latency, ran := stage["latency_ms"].(float64)
+				if wantRan := stage["status"] != "skipped"; ran != wantRan || latency < 0 {
+					t.Errorf("stage %v latency_ms = %v", stage["name"], stage["latency_ms"])
+				}
+				delete(stage, "latency_ms")
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("structuredContent = %#v\nwant %#v", got, tt.want)
+			}
+		})
 	}
 }

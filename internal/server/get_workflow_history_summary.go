@@ -244,7 +244,7 @@ func getWorkflowHistorySummary(cfg *config.Config, clients *temporal.Clients, pa
 		}
 		cuts := &listCuts{run: map[string]any{"target": t.Name, "workflow_id": in.WorkflowID, "run_id": runID}}
 		summary := s.summary(cuts)
-		if err := decodeMessages(ctx, batch, summary); err != nil {
+		if err := decodeMessages(ctx, batch, summary, t.PayloadRedactionServer != ""); err != nil {
 			return nil, none, err
 		}
 		return nil, envelope[historySummary]{Target: &t.Name, Result: summary, Complete: !cuts.cut}, nil
@@ -311,7 +311,8 @@ func (e *ending) fail(f *failurepb.Failure, eventID int64) {
 }
 
 func newFailureMessage(f *failurepb.Failure, eventID int64) failureMessage {
-	return failureMessage{Message: f.GetMessage(), EventID: eventID, encoded: f.GetEncodedAttributes()}
+	message, _ := messageAndStackTrace(f)
+	return failureMessage{Message: message, EventID: eventID, encoded: f.GetEncodedAttributes()}
 }
 
 func (s *summarizer) add(e *historypb.HistoryEvent) error {
@@ -628,10 +629,9 @@ func cutList[T any](items []T, cuts *listCuts, types ...enumspb.EventType) summa
 	return l
 }
 
-// decodeMessages replaces the message of each failureMessage in summary whose attributes the SDK encoded with the
-// message in those attributes when the target's payload_handling shows them as JSON, and otherwise sets
-// message_unavailable to why it does not.
-func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySummary) error {
+// decodeMessages sets the message of each failureMessage in summary that has encoded attributes from the attributes
+// the target shows, or message_unavailable to why it can't.
+func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySummary, hasRedactionServer bool) error {
 	fields := map[*failureMessage]*payload.Field{}
 	add := func(f *failureMessage) {
 		if f != nil && f.encoded != nil {
@@ -655,13 +655,19 @@ func decodeMessages(ctx context.Context, batch *payload.Batch, summary historySu
 	}
 	for f, field := range fields {
 		var attributes struct {
-			Message string `json:"message"`
+			Message *string `json:"message"`
 		}
-		if v, ok := field.Value.(json.RawMessage); ok {
-			if json.Unmarshal(v, &attributes) == nil {
-				f.Message = attributes.Message
-			}
-		} else {
+		v, ok := field.Value.(json.RawMessage)
+		parsed := ok && json.Unmarshal(v, &attributes) == nil
+		switch {
+		case parsed && attributes.Message != nil:
+			f.Message = *attributes.Message
+		case hasRedactionServer && field.Handling != "omitted":
+			// The redaction server's copy of the attributes has no readable message.
+			f.MessageUnavailable = new("redacted")
+		case parsed:
+			f.Message = ""
+		case !ok:
 			reason := "decode_failed"
 			if field.Reason != "" {
 				reason = field.Reason

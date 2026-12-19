@@ -48,6 +48,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
@@ -267,7 +268,7 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 	payloads := newRenderer(t, cfg, slog.New(slog.DiscardHandler))
 	beat := `[{"handling":"passthrough","value":"beat"}]`
 
-	// want is [encoded_attributes, last_heartbeat_details].
+	// want is [message, stack_trace, encoded_attributes, last_heartbeat_details].
 	tests := []struct {
 		name string
 		in   *failurepb.Failure
@@ -276,24 +277,26 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 		{
 			name: "encoded attributes",
 			in: &failurepb.Failure{
+				Message:           "secret message",
+				StackTrace:        "secret stack trace",
 				EncodedAttributes: encoded,
 				FailureInfo:       &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "T"}},
 			},
-			want: `[{"handling":"passthrough","value":"secret"},[]]`,
+			want: `["Encoded failure","",{"handling":"passthrough","value":"secret"},[]]`,
 		},
 		{
 			name: "timeout",
 			in: &failurepb.Failure{
 				FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{LastHeartbeatDetails: heartbeat}},
 			},
-			want: `[null,` + beat + `]`,
+			want: `["","",null,` + beat + `]`,
 		},
 		{
 			name: "reset workflow",
 			in: &failurepb.Failure{
 				FailureInfo: &failurepb.Failure_ResetWorkflowFailureInfo{ResetWorkflowFailureInfo: &failurepb.ResetWorkflowFailureInfo{LastHeartbeatDetails: heartbeat}},
 			},
-			want: `[null,` + beat + `]`,
+			want: `["","",null,` + beat + `]`,
 		},
 	}
 	for _, tt := range tests {
@@ -303,8 +306,8 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 			if err := batch.Render(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if b, err := json.Marshal([]any{got.EncodedAttributes, got.LastHeartbeatDetails}); err != nil || string(b) != tt.want {
-				t.Errorf("[encoded_attributes, last_heartbeat_details] = %s (%v), want %s", b, err, tt.want)
+			if b, err := json.Marshal([]any{got.Message, got.StackTrace, got.EncodedAttributes, got.LastHeartbeatDetails}); err != nil || string(b) != tt.want {
+				t.Errorf("[message, stack_trace, encoded_attributes, last_heartbeat_details] = %s (%v), want %s", b, err, tt.want)
 			}
 		})
 	}
@@ -599,6 +602,25 @@ func TestToolsOnDevServer(t *testing.T) {
 	zlib := converter.NewZlibCodec(converter.ZlibCodecOptions{AlwaysEncode: true})
 	codecHandler := converter.NewPayloadCodecHTTPHandler(zlib)
 	codecServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redact" {
+			// As a redaction server, it replaces payloads alternately with JSON that has no message and with empty payloads.
+			var in commonpb.Payloads
+			if body, err := io.ReadAll(r.Body); err != nil || protojson.Unmarshal(body, &in) != nil {
+				http.Error(w, "not payloads", http.StatusBadRequest)
+				return
+			}
+			out := &commonpb.Payloads{}
+			for i := range in.GetPayloads() {
+				p := &commonpb.Payload{}
+				if i%2 == 0 {
+					p = &commonpb.Payload{Metadata: map[string][]byte{converter.MetadataEncoding: []byte(converter.MetadataEncodingJSON)}, Data: []byte(`{}`)}
+				}
+				out.Payloads = append(out.Payloads, p)
+			}
+			b, _ := protojson.Marshal(out)
+			w.Write(b)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer codec-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -799,6 +821,8 @@ func TestToolsOnDevServer(t *testing.T) {
 		"      - {type: OrderWorkflow, task_queue: start-unpolled, description: Authorizes payment for an order., input_schema: [{type: object, required: [order_id], properties: {order_id: {type: string}}}, {}]}\n"+
 		"      - {type: waitForSignal, task_queue: %[6]s}\n"+
 		"  - {name: dev-unauthorized, description: x, address: %[3]q, namespace: default, payload_handling: decode, codec: unauthorized, workflows: [{type: OrderWorkflow, task_queue: %[6]s}]}\n"+
+		"  - {name: dev-unredacted, description: x, address: %[3]q, namespace: default, payload_handling: passthrough, payload_redaction_server: http://%[4]s/redact}\n"+
+		"  - {name: dev-redacted, description: x, address: %[3]q, namespace: default, payload_handling: decode, codec: test, payload_redaction_server: \"%[1]s/redact\"}\n"+
 		"  - {name: down, description: x, address: %[4]q, namespace: default}\n"+
 		"  - {name: misconfigured, description: x, address: %[3]q, namespace: nosuchns}\n"+
 		"  - {name: dev-handler, description: x, address: %[3]q, namespace: %[5]s}\n", codecServer.URL, codecAuthorization, dev.FrontendHostPort(), unreachable, handlerNamespace, fixture.TaskQueue)), 0o600); err != nil {
@@ -830,6 +854,7 @@ func TestToolsOnDevServer(t *testing.T) {
 						map[string]any{"name": "server", "status": "ok", "reason": nil},
 						map[string]any{"name": "namespace", "status": "ok", "reason": nil},
 						map[string]any{"name": "codec", "status": "ok", "reason": nil},
+						map[string]any{"name": "redaction", "status": "skipped", "reason": "not run because the target has no redaction server"},
 					}},
 					"complete":  true,
 					"next_call": nil,
@@ -843,6 +868,7 @@ func TestToolsOnDevServer(t *testing.T) {
 						map[string]any{"name": "server", "status": "ok", "reason": nil},
 						map[string]any{"name": "namespace", "status": "ok", "reason": nil},
 						map[string]any{"name": "codec", "status": "ok", "reason": nil},
+						map[string]any{"name": "redaction", "status": "skipped", "reason": "not run because the target has no redaction server"},
 					}},
 					"complete":  true,
 					"next_call": nil,
@@ -856,6 +882,7 @@ func TestToolsOnDevServer(t *testing.T) {
 						map[string]any{"name": "server", "status": "failed", "reason": "Unavailable: could not connect to the Temporal server"},
 						map[string]any{"name": "namespace", "status": "skipped", "reason": "not run because the server stage failed"},
 						map[string]any{"name": "codec", "status": "skipped", "reason": "not run because the target has no codec"},
+						map[string]any{"name": "redaction", "status": "skipped", "reason": "not run because the target has no redaction server"},
 					}},
 					"complete":  true,
 					"next_call": nil,
@@ -869,6 +896,7 @@ func TestToolsOnDevServer(t *testing.T) {
 						map[string]any{"name": "server", "status": "ok", "reason": nil},
 						map[string]any{"name": "namespace", "status": "failed", "reason": "NotFound: Namespace nosuchns is not found."},
 						map[string]any{"name": "codec", "status": "skipped", "reason": "not run because the target has no codec"},
+						map[string]any{"name": "redaction", "status": "skipped", "reason": "not run because the target has no redaction server"},
 					}},
 					"complete":  true,
 					"next_call": nil,
@@ -1151,7 +1179,7 @@ func TestToolsOnDevServer(t *testing.T) {
 				}
 				return f
 			}
-			const unauthorized = "the codec server responded HTTP 401 Unauthorized"
+			const unauthorized, unredacted = "the codec server responded HTTP 401 Unauthorized", "could not connect to the redaction server: connection refused"
 			result := map[string]string{"enrichment": "product-enriched:1", "payment": "payment-authorized:1"}
 			for _, tt := range []struct {
 				target       string
@@ -1160,6 +1188,7 @@ func TestToolsOnDevServer(t *testing.T) {
 				{"dev-passthrough", stored(result), stored("gift")},
 				{"dev-omit", omitted("payload_handling", "", result), omitted("payload_handling", "", "gift")},
 				{"dev-unauthorized", omitted("decode_failed", unauthorized, result), omitted("decode_failed", unauthorized, "gift")},
+				{"dev-unredacted", omitted("redaction_failed", unredacted, result), omitted("redaction_failed", unredacted, "gift")},
 			} {
 				t.Run(tt.target, func(t *testing.T) {
 					check(t, getRuns(t, tt.target, map[string]any{"workflow_id": "order-completed"})[0], map[string]any{
@@ -2434,17 +2463,17 @@ func TestToolsOnDevServer(t *testing.T) {
 				}))
 			}
 			markers := h[enumspb.EVENT_TYPE_MARKER_RECORDED]
-			wantMarkers := func(unavailable any) map[string]any {
+			wantMarkers := func(message string, unavailable any) map[string]any {
 				return map[string]any{
 					"names":        list(map[string]any{"name": "LocalActivity", "count": 2.0, "failed": 1.0, "last_event_id": id(markers[1])}),
-					"unsuccessful": list(map[string]any{"name": "LocalActivity", "message": "entry rejected", "event_id": id(markers[0]), "message_unavailable": unavailable}),
+					"unsuccessful": list(map[string]any{"name": "LocalActivity", "message": message, "event_id": id(markers[0]), "message_unavailable": unavailable}),
 				}
 			}
 			check(t, got, map[string]any{
 				"workflow_id": "summarized",
 				"run_id":      run.GetRunID(),
 				"activities":  wantActivities("entry rejected", nil),
-				"markers":     wantMarkers(nil),
+				"markers":     wantMarkers("entry rejected", nil),
 				"child_workflows": map[string]any{
 					"types": list(child("waitForSignal", map[string]any{"completed": 1.0}), child("rejectWithDetails", map[string]any{"failed": 1.0})),
 					"unsuccessful": list(map[string]any{
@@ -2487,14 +2516,17 @@ func TestToolsOnDevServer(t *testing.T) {
 				t.Errorf("signal names from next_call = %v, want %v", listed, names)
 			}
 
-			for target, reason := range map[string]string{"dev-omit": "payload_handling", "dev-passthrough": "payload_handling", "dev-unauthorized": "decode_failed"} {
+			for target, reason := range map[string]string{"dev-omit": "payload_handling", "dev-passthrough": "payload_handling", "dev-unauthorized": "decode_failed", "dev-unredacted": "redaction_failed", "dev-redacted": "redacted"} {
 				t.Run(target, func(t *testing.T) {
 					check(t, summarize(t, map[string]any{"target": target, "workflow_id": "summarized"}), map[string]any{
 						"activities": wantActivities("Encoded failure", reason),
-						// The Go SDK records a local activity's failure with its message decoded beside the encoded attributes.
-						"markers": wantMarkers(reason),
-						"updates": wantUpdates(h, "Encoded failure", reason),
+						"markers":    wantMarkers("Encoded failure", reason),
+						"updates":    wantUpdates(h, "Encoded failure", reason),
 					})
+					marker := historyEvents(callTool(t, "get_workflow_history", map[string]any{"target": target, "workflow_id": "summarized", "order": "newest_first", "event_range": map[string]any{"first": id(markers[0]), "last": id(markers[0])}}))[0]
+					if f := attributes(marker)["failure"].(map[string]any); f["message"] != "Encoded failure" || f["stack_trace"] != "" {
+						t.Errorf("local activity marker's failure has message %#v and stack_trace %#v, want Encoded failure and an empty stack_trace", f["message"], f["stack_trace"])
+					}
 				})
 			}
 		})

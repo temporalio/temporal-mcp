@@ -243,6 +243,10 @@ type TargetSettings struct {
 	// PayloadHandling is PayloadDecode, decodes the target's payloads. It is
 	// required with PayloadDecode.
 	Codec string `yaml:"codec"`
+	// PayloadRedactionServer, when set, is the URL of a server that redacts the
+	// payloads tool responses show, taking and returning them as a codec server's
+	// /decode does. It is not allowed with PayloadOmit.
+	PayloadRedactionServer string `yaml:"payload_redaction_server"`
 	// Workflows are the workflows that start_workflow may start on the target.
 	Workflows []Workflow `yaml:"workflows"`
 }
@@ -427,9 +431,10 @@ type keyNodes struct {
 	Auth             yaml.Node `yaml:"auth"`
 	Authorization    yaml.Node `yaml:"authorization"`
 	Targets          []struct {
-		APIKey    yaml.Node          `yaml:"api_key"`
-		TLS       yaml.Node          `yaml:"tls"`
-		Workflows []workflowKeyNodes `yaml:"workflows"`
+		APIKey                 yaml.Node          `yaml:"api_key"`
+		TLS                    yaml.Node          `yaml:"tls"`
+		PayloadRedactionServer yaml.Node          `yaml:"payload_redaction_server"`
+		Workflows              []workflowKeyNodes `yaml:"workflows"`
 	} `yaml:"targets"`
 }
 
@@ -483,14 +488,18 @@ func decode(data []byte, dir string, validate func(*Config, *keyNodes) error) (*
 		emptyListIfPresent(&p.ToolsDeny, k.ToolsDeny)
 		cfg.Authorization.Profiles[name] = p
 	}
+	var blankRedaction []error
 	for i, t := range keys.Targets {
 		emptyIfPresent(&cfg.Targets[i].APIKey, t.APIKey)
 		emptyIfPresent(&cfg.Targets[i].TLS, t.TLS)
+		if t.PayloadRedactionServer.Kind != 0 && cfg.Targets[i].PayloadRedactionServer == "" {
+			blankRedaction = append(blankRedaction, fmt.Errorf("targets[%d]: payload_redaction_server is empty", i))
+		}
 		if err := decodeWorkflows(fmt.Sprintf("targets[%d]", i), dir, cfg.Targets[i].Workflows, t.Workflows); err != nil {
 			return nil, err
 		}
 	}
-	if err := errors.Join(validate(&cfg, &keys), cfg.Settings.validate(), cfg.validateTargets()); err != nil {
+	if err := errors.Join(validate(&cfg, &keys), cfg.Settings.validate(), cfg.validateTargets(), errors.Join(blankRedaction...)); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
@@ -503,7 +512,8 @@ func parseTokenExchange(data []byte, dir string) (*Config, error) {
 	var keys struct {
 		settingsKeyNodes `yaml:",inline"`
 		Namespaces       map[string]struct {
-			Workflows []workflowKeyNodes `yaml:"workflows"`
+			PayloadRedactionServer yaml.Node          `yaml:"payload_redaction_server"`
+			Workflows              []workflowKeyNodes `yaml:"workflows"`
 		} `yaml:"namespaces"`
 	}
 	if err := decodeYAML("config", data, &f, &keys); err != nil {
@@ -528,6 +538,9 @@ func parseTokenExchange(data []byte, dir string) (*Config, error) {
 		n, label := f.Namespaces[id], fmt.Sprintf("namespaces: %q", id)
 		if err := decodeWorkflows(label, dir, n.Workflows, keys.Namespaces[id].Workflows); err != nil {
 			return nil, err
+		}
+		if keys.Namespaces[id].PayloadRedactionServer.Kind != 0 && n.PayloadRedactionServer == "" {
+			errs = append(errs, fmt.Errorf("%s: payload_redaction_server is empty", label))
 		}
 		cfg.Targets = append(cfg.Targets, Target{Name: id, Address: n.Address, Namespace: id, TargetSettings: n.TargetSettings})
 		if !NamespaceID.MatchString(id) {
@@ -843,6 +856,14 @@ func (s *TargetSettings) validate(label string, codecs map[string]Codec) []error
 	}
 	if s.PayloadHandling == PayloadDecode && s.Codec == "" {
 		errs = append(errs, fmt.Errorf("%s: codec is required with payload_handling %s", label, PayloadDecode))
+	}
+	if s.PayloadRedactionServer != "" {
+		if err := validateURL(label+": payload_redaction_server", s.PayloadRedactionServer, false, false); err != nil {
+			errs = append(errs, err)
+		}
+		if s.PayloadHandling == "" || s.PayloadHandling == PayloadOmit {
+			errs = append(errs, fmt.Errorf("%s: payload_redaction_server requires payload_handling %s or %s", label, PayloadPassthrough, PayloadDecode))
+		}
 	}
 	types := map[string]int{}
 	for k, w := range s.Workflows {

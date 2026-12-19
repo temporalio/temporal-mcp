@@ -82,6 +82,8 @@ Payloads are your application's data: workflow inputs and results, memos, heartb
 
 Your codec server must accept requests from the MCP server itself. The server can't pass on a user's Temporal Cloud login the way the Temporal UI does, so give it its own `Authorization` header value, such as a bearer token. If a payload can't be decoded, it's left out of the response and the reason is logged.
 
+With `passthrough` or `decode`, a target's `payload_redaction_server` can point to a server you run that redacts the payloads before agents see them.
+
 ## What it does not do (first release)
 
 - No changes to workflows, except starting the ones you explicitly allow (no resets, signals, or terminations)

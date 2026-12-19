@@ -231,17 +231,17 @@ func TestGetWorkflowHistorySummaryOnDevServer(t *testing.T) {
 			}))
 		}
 		markers := h[enumspb.EVENT_TYPE_MARKER_RECORDED]
-		wantMarkers := func(unavailable any) map[string]any {
+		wantMarkers := func(message string, unavailable any) map[string]any {
 			return map[string]any{
 				"names":        list(map[string]any{"name": "LocalActivity", "count": 2.0, "failed": 1.0, "last_event_id": id(markers[1])}),
-				"unsuccessful": list(map[string]any{"name": "LocalActivity", "message": "entry rejected", "event_id": id(markers[0]), "message_unavailable": unavailable}),
+				"unsuccessful": list(map[string]any{"name": "LocalActivity", "message": message, "event_id": id(markers[0]), "message_unavailable": unavailable}),
 			}
 		}
 		check(t, got, map[string]any{
 			"workflow_id": summarizedID,
 			"run_id":      run.GetRunID(),
 			"activities":  wantActivities("entry rejected", nil),
-			"markers":     wantMarkers(nil),
+			"markers":     wantMarkers("entry rejected", nil),
 			"child_workflows": map[string]any{
 				"types": list(child("waitForSignal", map[string]any{"completed": 1.0}), child("rejectWithDetails", map[string]any{"failed": 1.0})),
 				"unsuccessful": list(map[string]any{
@@ -284,14 +284,17 @@ func TestGetWorkflowHistorySummaryOnDevServer(t *testing.T) {
 			t.Errorf("signal names from next_call = %v, want %v", listed, names)
 		}
 
-		for target, reason := range map[string]string{"dev-omit": "payload_handling", "dev-passthrough": "payload_handling", "dev-unauthorized": "decode_failed"} {
+		for target, reason := range map[string]string{"dev-omit": "payload_handling", "dev-passthrough": "payload_handling", "dev-unauthorized": "decode_failed", "dev-unredacted": "redaction_failed", "dev-redacted": "redacted"} {
 			t.Run(target, func(t *testing.T) {
 				check(t, summarize(t, map[string]any{"target": target, "workflow_id": summarizedID}), map[string]any{
 					"activities": wantActivities("Encoded failure", reason),
-					// The Go SDK records a local activity's failure with its message decoded beside the encoded attributes.
-					"markers": wantMarkers(reason),
-					"updates": wantUpdates(h, "Encoded failure", reason),
+					"markers":    wantMarkers("Encoded failure", reason),
+					"updates":    wantUpdates(h, "Encoded failure", reason),
 				})
+				marker := historyEvents(d.callTool(t, "get_workflow_history", map[string]any{"target": target, "workflow_id": summarizedID, "order": "newest_first", "event_range": map[string]any{"first": id(markers[0]), "last": id(markers[0])}}))[0]
+				if f := attributes(marker)["failure"].(map[string]any); f["message"] != "Encoded failure" || f["stack_trace"] != "" {
+					t.Errorf("local activity marker's failure has message %#v and stack_trace %#v, want Encoded failure and an empty stack_trace", f["message"], f["stack_trace"])
+				}
 			})
 		}
 	})

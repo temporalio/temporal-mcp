@@ -19,6 +19,7 @@ token_exchange:
       [ aliases: [ <string>, ... ] ]
       [ payload_handling: <string> | default = omit ]
       [ codec: <string> ]
+      [ payload_redaction_server: <url> ]
       [ workflows:
           - type: <string>
             task_queue: <string>
@@ -51,7 +52,7 @@ When a token exchange fails, the server logs the cause, and [Interpreting Failur
 
 ## Each user's targets
 
-Each user sees the Temporal Cloud namespaces they can read, as long as the namespace is active (or being updated) and uses API keys rather than mTLS. A target is named by its namespace ID, such as `payments-prod.a1b2c`, and shows the namespace's description from Temporal Cloud, plus any settings from its entry in [`namespaces`](#namespaces). Temporal Cloud decides what each user can do on a namespace, and users only see a namespace's workflows and codec if they can read it.
+Each user sees the Temporal Cloud namespaces they can read, as long as the namespace is active (or being updated) and uses API keys rather than mTLS. A target is named by its namespace ID, such as `payments-prod.a1b2c`, and shows the namespace's description from Temporal Cloud, plus any settings from its entry in [`namespaces`](#namespaces). Temporal Cloud decides what each user can do on a namespace, and users only see a namespace's workflows, codec and redaction server if they can read it.
 
 ## `namespaces`
 
@@ -60,6 +61,7 @@ Optional. Use this to add settings to specific namespaces, keyed by namespace ID
 - `aliases` (list of strings, optional): Other names agents may use for the namespace, matched ignoring case like a target's [`aliases`](config.md#targets). Aliases can't be empty, can't look like a namespace ID, and must be unique, all ignoring case.
 - `payload_handling` (string, default `omit`): How tool responses show the namespace's payloads, one of `omit`, `passthrough` or `decode`, described under [Payloads and `codecs`](config.md#payloads-and-codecs).
 - `codec` (string, required with `payload_handling: decode`): The name of the namespace's codec server in `codecs`, as with a target's [`codec`](config.md#targets).
+- `payload_redaction_server` (url, optional): The URL of a server you run that redacts the namespace's payloads before agents see them, as with a target's [`payload_redaction_server`](config.md#targets).
 - `workflows` (list, optional): The workflows that agents may start on the namespace with `start_workflow`, as with a target's [`workflows`](config.md#targets). With `allow_writes: true`, every user who can read the namespace may start them, as long as Temporal lets that user start workflows there.
 - `address` (host:port, optional): Use this if you reach Temporal Cloud over private connectivity without private DNS, such as an AWS PrivateLink endpoint like `vpce-0a1b2c.vpce-svc-3d4e5f.us-east-1.vpce.amazonaws.com:7233`. The server connects there instead of the namespace's own endpoint, but still asks for `<namespace ID>.tmprl.cloud` in the TLS handshake. With private DNS set up, you don't need it.
 

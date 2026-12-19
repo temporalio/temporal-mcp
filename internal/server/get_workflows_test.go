@@ -245,7 +245,7 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 	payloads := newRenderer(t, cfg, slog.New(slog.DiscardHandler))
 	beat := `[{"handling":"passthrough","value":"beat"}]`
 
-	// want is [encoded_attributes, last_heartbeat_details].
+	// want is [message, stack_trace, encoded_attributes, last_heartbeat_details].
 	tests := []struct {
 		name string
 		in   *failurepb.Failure
@@ -254,24 +254,26 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 		{
 			name: "encoded attributes",
 			in: &failurepb.Failure{
+				Message:           "secret message",
+				StackTrace:        "secret stack trace",
 				EncodedAttributes: encoded,
 				FailureInfo:       &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "T"}},
 			},
-			want: `[{"handling":"passthrough","value":"secret"},[]]`,
+			want: `["Encoded failure","",{"handling":"passthrough","value":"secret"},[]]`,
 		},
 		{
 			name: "timeout",
 			in: &failurepb.Failure{
 				FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{LastHeartbeatDetails: heartbeat}},
 			},
-			want: `[null,` + beat + `]`,
+			want: `["","",null,` + beat + `]`,
 		},
 		{
 			name: "reset workflow",
 			in: &failurepb.Failure{
 				FailureInfo: &failurepb.Failure_ResetWorkflowFailureInfo{ResetWorkflowFailureInfo: &failurepb.ResetWorkflowFailureInfo{LastHeartbeatDetails: heartbeat}},
 			},
-			want: `[null,` + beat + `]`,
+			want: `["","",null,` + beat + `]`,
 		},
 	}
 	for _, tt := range tests {
@@ -281,8 +283,8 @@ func TestToFailureEncodedAttributesAndLastHeartbeatDetails(t *testing.T) {
 			if err := batch.Render(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if b, err := json.Marshal([]any{got.EncodedAttributes, got.LastHeartbeatDetails}); err != nil || string(b) != tt.want {
-				t.Errorf("[encoded_attributes, last_heartbeat_details] = %s (%v), want %s", b, err, tt.want)
+			if b, err := json.Marshal([]any{got.Message, got.StackTrace, got.EncodedAttributes, got.LastHeartbeatDetails}); err != nil || string(b) != tt.want {
+				t.Errorf("[message, stack_trace, encoded_attributes, last_heartbeat_details] = %s (%v), want %s", b, err, tt.want)
 			}
 		})
 	}
@@ -680,7 +682,7 @@ func TestGetWorkflowsOnDevServer(t *testing.T) {
 			}
 			return f
 		}
-		const unauthorized = "the codec server responded HTTP 401 Unauthorized"
+		const unauthorized, unredacted = "the codec server responded HTTP 401 Unauthorized", "could not connect to the redaction server: connection refused"
 		result := map[string]string{"enrichment": "product-enriched:1", "payment": "payment-authorized:1"}
 		for _, tt := range []struct {
 			target       string
@@ -689,6 +691,7 @@ func TestGetWorkflowsOnDevServer(t *testing.T) {
 			{"dev-passthrough", stored(result), stored("gift")},
 			{"dev-omit", omitted("payload_handling", "", result), omitted("payload_handling", "", "gift")},
 			{"dev-unauthorized", omitted("decode_failed", unauthorized, result), omitted("decode_failed", unauthorized, "gift")},
+			{"dev-unredacted", omitted("redaction_failed", unredacted, result), omitted("redaction_failed", unredacted, "gift")},
 		} {
 			t.Run(tt.target, func(t *testing.T) {
 				check(t, getRuns(t, tt.target, map[string]any{"workflow_id": "order-completed"})[0], map[string]any{

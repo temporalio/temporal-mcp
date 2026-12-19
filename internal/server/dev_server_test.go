@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/temporalio/temporal-mcp/internal/fixture"
@@ -214,6 +215,25 @@ func startDevServer(ctx context.Context, t *testing.T) *devServer {
 	zlib := converter.NewZlibCodec(converter.ZlibCodecOptions{AlwaysEncode: true})
 	codecHandler := converter.NewPayloadCodecHTTPHandler(zlib)
 	codecServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redact" {
+			// As a redaction server, it replaces payloads alternately with JSON that has no message and with empty payloads.
+			var in commonpb.Payloads
+			if body, err := io.ReadAll(r.Body); err != nil || protojson.Unmarshal(body, &in) != nil {
+				http.Error(w, "not payloads", http.StatusBadRequest)
+				return
+			}
+			out := &commonpb.Payloads{}
+			for i := range in.GetPayloads() {
+				p := &commonpb.Payload{}
+				if i%2 == 0 {
+					p = &commonpb.Payload{Metadata: map[string][]byte{converter.MetadataEncoding: []byte(converter.MetadataEncodingJSON)}, Data: []byte(`{}`)}
+				}
+				out.Payloads = append(out.Payloads, p)
+			}
+			b, _ := protojson.Marshal(out)
+			w.Write(b)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer codec-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -459,6 +479,8 @@ func startDevServer(ctx context.Context, t *testing.T) *devServer {
 			"      - {type: OrderWorkflow, task_queue: start-unpolled, description: Authorizes payment for an order., input_schema: [{type: object, required: [order_id], properties: {order_id: {type: string}}}, {}]}\n"+
 			"      - {type: waitForSignal, task_queue: %[6]s}\n"+
 			"  - {name: dev-unauthorized, description: x, address: %[3]q, namespace: %[7]s, payload_handling: decode, codec: unauthorized, workflows: [{type: OrderWorkflow, task_queue: %[6]s}]}\n"+
+			"  - {name: dev-unredacted, description: x, address: %[3]q, namespace: %[7]s, payload_handling: passthrough, payload_redaction_server: http://%[4]s/redact}\n"+
+			"  - {name: dev-redacted, description: x, address: %[3]q, namespace: %[7]s, payload_handling: decode, codec: test, payload_redaction_server: \"%[1]s/redact\"}\n"+
 			"  - {name: down, description: x, address: %[4]q, namespace: default}\n"+
 			"  - {name: misconfigured, description: x, address: %[3]q, namespace: nosuchns}\n"+
 			"  - {name: dev-handler, description: x, address: %[3]q, namespace: %[5]s}\n", codecServer.URL, codecAuthorization, dev.FrontendHostPort(), unreachable, handlerNamespace, fixture.TaskQueue, namespace)

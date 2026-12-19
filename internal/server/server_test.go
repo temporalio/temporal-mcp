@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,8 @@ import (
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
 	"github.com/temporalio/temporal-mcp/internal/identity"
@@ -431,19 +434,27 @@ func TestReload(t *testing.T) {
 	}
 }
 
-// memoWorkflowService describes each workflow as a running run with a JSON memo.
+// memoWorkflowService describes each workflow as an open run with its ID as a JSON memo, and "deleted" as a closed
+// run with no history.
 type memoWorkflowService struct{ fakeWorkflowService }
 
 func (memoWorkflowService) DescribeWorkflowExecution(_ context.Context, req *workflowservice.DescribeWorkflowExecutionRequest) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
-	memo := map[string]*commonpb.Payload{"note": {Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`"gift"`)}}
-	return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-		Execution: req.GetExecution(),
-		Memo:      &commonpb.Memo{Fields: memo},
-	}}, nil
+	id := req.GetExecution().GetWorkflowId()
+	memo := map[string]*commonpb.Payload{"note": {Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: fmt.Appendf(nil, "%q", id)}}
+	info := &workflowpb.WorkflowExecutionInfo{Execution: req.GetExecution(), Memo: &commonpb.Memo{Fields: memo}}
+	if id == "deleted" {
+		info.CloseTime = timestamppb.Now()
+	}
+	return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: info}, nil
 }
 
-func TestCodecPassthroughHeaders(t *testing.T) {
+func (memoWorkflowService) GetWorkflowExecutionHistory(context.Context, *workflowservice.GetWorkflowExecutionHistoryRequest) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
+	return nil, status.Error(codes.NotFound, "workflow run not found")
+}
+
+func TestCodecRequests(t *testing.T) {
 	received := make(chan http.Header, 10)
+	var gotDeleted atomic.Bool
 	codecServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		received <- r.Header.Clone()
 		body, _ := io.ReadAll(r.Body)
@@ -451,6 +462,10 @@ func TestCodecPassthroughHeaders(t *testing.T) {
 		if string(body) == `{"payloads":[]}` {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		// get_workflows doesn't show the deleted run, so the codec server must never get its memo.
+		if strings.Contains(string(body), base64.StdEncoding.EncodeToString([]byte(`"deleted"`))) {
+			gotDeleted.Store(true)
 		}
 		w.Write(body)
 	}))
@@ -494,7 +509,7 @@ func TestCodecPassthroughHeaders(t *testing.T) {
 		want   string
 	}{
 		{&mcp.CallToolParams{Name: "check_connection", Arguments: map[string]any{"target": "orders"}}, `{"name":"codec","status":"failed","latency_ms":`},
-		{&mcp.CallToolParams{Name: "get_workflows", Arguments: map[string]any{"target": "orders", "workflows": []any{map[string]any{"workflow_id": "order-1"}}}}, `"memo":{"note":{"handling":"decoded","value":"gift"}}`},
+		{&mcp.CallToolParams{Name: "get_workflows", Arguments: map[string]any{"target": "orders", "workflows": []any{map[string]any{"workflow_id": "deleted"}, map[string]any{"workflow_id": "order-1"}}}}, `"memo":{"note":{"handling":"decoded","value":"order-1"}}`},
 	} {
 		t.Run(tt.params.Name, func(t *testing.T) {
 			res, err := session.CallTool(t.Context(), tt.params)
@@ -523,6 +538,9 @@ func TestCodecPassthroughHeaders(t *testing.T) {
 				}
 			}
 		})
+	}
+	if gotDeleted.Load() {
+		t.Error("the codec server got the memo of the deleted run, which get_workflows doesn't show")
 	}
 	if !strings.Contains(out.String(), `"msg":"codec check failed"`) {
 		t.Errorf("log and audit records %s, want the codec check failure", &out)

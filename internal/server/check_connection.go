@@ -1,6 +1,6 @@
 // The check_connection tool, which checks that a target's Temporal server and namespace,
-// and its codec server if it has one, are reachable, and the wording of failed Temporal
-// calls, which hides server addresses.
+// and its codec and redaction servers if it has them, are reachable, and the wording of
+// failed Temporal calls, which hides server addresses.
 
 package server
 
@@ -65,21 +65,32 @@ func checkConnection(cfg *config.Config, clients *temporal.Clients, payloads *pa
 				return nil, envelope[connectionCheck]{}, err
 			}
 		}
-		codec := stage{Name: "codec", Status: "skipped", Reason: new("not run because the target has no codec")}
-		switch {
-		// With a source that checks reads, the namespace stage is the read check, which the codec stage needs to pass.
-		case source.checksRead() && namespace.Status != "ok":
-			codec.Reason = new("not run because the namespace stage did not succeed")
-		case t.Codec == "":
-		default:
-			codec, err = runStage(ctx, "codec", func(ctx context.Context) string { return payloads.CheckCodec(ctx, t.Name) })
-			if err != nil {
-				return nil, envelope[connectionCheck]{}, err
+		stages := []stage{server, namespace}
+		for _, c := range []struct {
+			name, noun string
+			has        bool
+			check      func(context.Context, string) string
+		}{
+			{"codec", "codec", t.Codec != "", payloads.CheckCodec},
+			{"redaction", "redaction server", t.PayloadRedactionServer != "", payloads.CheckRedaction},
+		} {
+			s := stage{Name: c.name, Status: "skipped", Reason: new("not run because the target has no " + c.noun)}
+			switch {
+			// With a source that checks reads, the namespace stage is the read check, which these stages need to pass.
+			case source.checksRead() && namespace.Status != "ok":
+				s.Reason = new("not run because the namespace stage did not succeed")
+			case !c.has:
+			default:
+				s, err = runStage(ctx, c.name, func(ctx context.Context) string { return c.check(ctx, t.Name) })
+				if err != nil {
+					return nil, envelope[connectionCheck]{}, err
+				}
 			}
+			stages = append(stages, s)
 		}
 		return nil, envelope[connectionCheck]{
 			Target:   &t.Name,
-			Result:   connectionCheck{Stages: []stage{server, namespace, codec}},
+			Result:   connectionCheck{Stages: stages},
 			Complete: true,
 		}, nil
 	}

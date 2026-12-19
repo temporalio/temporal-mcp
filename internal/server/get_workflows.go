@@ -235,8 +235,11 @@ func getWorkflows(cfg *config.Config, clients *temporal.Clients, payloads *paylo
 			return nil, none, err
 		}
 		batch := payloads.Batch(t.Name)
-		for _, b := range batches {
-			batch.Append(b)
+		for i, b := range batches {
+			// The codec server gets only the payloads the response shows: it may reject the whole request over one it can't decode.
+			if entries[i].Run != nil {
+				batch.Append(b)
+			}
 		}
 		if err := batch.Render(ctx); err != nil {
 			return nil, none, err
@@ -588,11 +591,10 @@ func toFailure(f *failurepb.Failure, batch *payload.Batch) *failure {
 		return nil
 	}
 	out := &failure{
-		Message:    f.GetMessage(),
-		StackTrace: f.GetStackTrace(),
-		Details:    batch.AddAll(f.GetApplicationFailureInfo().GetDetails()),
-		Cause:      toFailure(f.GetCause(), batch),
+		Details: batch.AddAll(f.GetApplicationFailureInfo().GetDetails()),
+		Cause:   toFailure(f.GetCause(), batch),
 	}
+	out.Message, out.StackTrace = messageAndStackTrace(f)
 	if ea := f.GetEncodedAttributes(); ea != nil {
 		out.EncodedAttributes = batch.Add(ea)
 	}
@@ -653,6 +655,15 @@ func toFailure(f *failurepb.Failure, batch *payload.Batch) *failure {
 		out.NexusHandler = &nexusHandlerFailure{Type: n.GetType(), RetryBehavior: n.GetRetryBehavior().String()}
 	}
 	return out
+}
+
+// messageAndStackTrace returns f's message and stack trace, or Encoded failure and an empty stack trace if f has
+// encoded_attributes, which the Temporal API makes their only copy.
+func messageAndStackTrace(f *failurepb.Failure) (string, string) {
+	if f.GetEncodedAttributes() != nil {
+		return "Encoded failure", ""
+	}
+	return f.GetMessage(), f.GetStackTrace()
 }
 
 // payloadFields is a Memo or a Header.

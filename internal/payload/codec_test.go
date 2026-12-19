@@ -39,7 +39,7 @@ func TestRequestFailure(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// net/http wraps transport failures in a URL error.
 			err := &url.Error{Op: "Post", URL: "https://codec.example/decode", Err: tt.err}
-			if got := requestFailure(err); got != tt.want {
+			if got := requestFailure("codec", err); got != tt.want {
 				t.Errorf("requestFailure = %q, want %q", got, tt.want)
 			}
 		})

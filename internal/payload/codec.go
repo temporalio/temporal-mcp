@@ -1,7 +1,8 @@
-// The codec server client, which speaks the protocol of the Temporal CLI's
-// --codec-endpoint: a POST to the endpoint's /decode or /encode path, with the
-// payloads as temporal.api.common.v1.Payloads in proto JSON, the target's namespace
-// in the X-Namespace header, the configured Authorization header, and the
+// The client of codec and redaction servers, which speaks the protocol of the
+// Temporal CLI's --codec-endpoint: a POST to the codec endpoint's /decode or /encode
+// path, or to the redaction server's URL, with the payloads as
+// temporal.api.common.v1.Payloads in proto JSON, the target's namespace in the
+// X-Namespace header, and, for a codec, its configured Authorization header and the
 // configured passthrough headers of the tool call's HTTP request.
 
 package payload
@@ -35,6 +36,7 @@ var codecClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Reques
 const maxCodecResponse = 128 << 20
 
 type codec struct {
+	kind               string // codec or redaction, as errors name the server
 	endpoint           string
 	namespace          string
 	authorization      func() (string, error) // nil without an authorization header
@@ -65,21 +67,22 @@ func (e *codecError) Error() string {
 	return e.reason + ": " + e.cause.Error()
 }
 
-// send posts ps to the codec server's path, /decode or /encode, and returns the payloads it responds with, in order.
+// send posts ps to the server's path, /decode or /encode for a codec and "" for a
+// redaction server, and returns the payloads it responds with, in order.
 func (c *codec) send(ctx context.Context, path string, ps []*commonpb.Payload) ([]*commonpb.Payload, *codecError) {
 	// Proto JSON leaves out an empty list, which some codec servers then fail to read.
 	body := []byte(`{"payloads":[]}`)
 	if len(ps) > 0 {
 		var err error
 		if body, err = protojson.Marshal(&commonpb.Payloads{Payloads: ps}); err != nil {
-			return nil, &codecError{"the payloads could not be serialized for the codec server", err}
+			return nil, &codecError{"the payloads could not be serialized for the " + c.kind + " server", err}
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, codecTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+path, bytes.NewReader(body))
 	if err != nil {
-		return nil, &codecError{"the codec server's endpoint is not a valid URL", err}
+		return nil, &codecError{urlSetting(c.kind) + " is not a valid URL", err}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Namespace", c.namespace)
@@ -98,58 +101,69 @@ func (c *codec) send(ctx context.Context, path string, ps []*commonpb.Payload) (
 	}
 	resp, err := codecClient.Do(req)
 	if err != nil {
-		return nil, &codecError{requestFailure(err), err}
+		return nil, &codecError{requestFailure(c.kind, err), err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		reason := fmt.Sprintf("the codec server responded HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+		reason := fmt.Sprintf("the %s server responded HTTP %d %s", c.kind, resp.StatusCode, http.StatusText(resp.StatusCode))
 		if resp.StatusCode/100 == 3 {
-			reason += "; redirects are not followed, so the codec endpoint must be the URL the codec server redirects to, without " + path
+			reason += "; redirects are not followed, so " + urlSetting(c.kind) + " must be the URL the " + c.kind + " server redirects to"
+			if path != "" {
+				reason += ", without " + path
+			}
 		}
 		return nil, &codecError{reason, nil}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCodecResponse+1))
 	if err != nil {
-		return nil, &codecError{"the codec server's response could not be read", err}
+		return nil, &codecError{"the " + c.kind + " server's response could not be read", err}
 	}
 	if len(data) > maxCodecResponse {
-		return nil, &codecError{"the codec server's response is larger than 128 MiB", nil}
+		return nil, &codecError{"the " + c.kind + " server's response is larger than 128 MiB", nil}
 	}
 	var out commonpb.Payloads
 	// protojson's error quotes the response, which can hold customer data.
 	if protojson.Unmarshal(data, &out) != nil {
-		return nil, &codecError{"the codec server's response is not a list of payloads", nil}
+		return nil, &codecError{"the " + c.kind + " server's response is not a list of payloads", nil}
 	}
 	if len(out.GetPayloads()) != len(ps) {
-		return nil, &codecError{"the codec server returned a different number of payloads than it was sent", fmt.Errorf("got %d, sent %d", len(out.GetPayloads()), len(ps))}
+		return nil, &codecError{"the " + c.kind + " server returned a different number of payloads than it was sent", fmt.Errorf("got %d, sent %d", len(out.GetPayloads()), len(ps))}
 	}
 	return out.GetPayloads(), nil
 }
 
-// requestFailure words a failed codec request by its kind alone: err names the
-// endpoint's URL, and a certificate or DNS error may name hosts.
-func requestFailure(err error) string {
+// urlSetting names the setting that holds the URL of a server of kind, as errors give it.
+func urlSetting(kind string) string {
+	if kind == "redaction" {
+		return "payload_redaction_server"
+	}
+	return "the codec endpoint"
+}
+
+// requestFailure words a failed request to a server of kind, such as codec, by the
+// failure's type alone: err names the URL, and a certificate or DNS error may name hosts.
+func requestFailure(kind string, err error) string {
 	var timeout interface{ Timeout() bool }
 	var invalid x509.CertificateInvalidError
 	var errno syscall.Errno
 	switch {
 	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout():
-		return "timed out waiting for the codec server"
+		return "timed out waiting for the " + kind + " server"
 	case errors.As(err, new(x509.UnknownAuthorityError)):
-		return "the codec server's TLS certificate does not chain to a trusted CA"
+		return "the " + kind + " server's TLS certificate does not chain to a trusted CA"
 	case errors.As(err, new(x509.HostnameError)):
-		return "the codec server's TLS certificate is not valid for the codec endpoint's host"
+		return "the " + kind + " server's TLS certificate is not valid for " + urlSetting(kind) + "'s host"
 	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
-		return "the codec server's TLS certificate has expired or is not yet valid"
+		return "the " + kind + " server's TLS certificate has expired or is not yet valid"
 	case errors.As(err, new(*tls.CertificateVerificationError)):
-		return "the TLS certificate check with the codec server failed"
+		return "the TLS certificate check with the " + kind + " server failed"
 	case errors.As(err, new(*net.DNSError)):
-		return "could not look up the codec server's host name"
+		return "could not look up the " + kind + " server's host name"
 	case errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE):
-		return "the codec server closed the connection without responding"
+		return "the " + kind + " server closed the connection without responding"
 	case errors.As(err, &errno):
 		// An errno's text, such as connection refused, names no address.
-		return "could not connect to the codec server: " + errno.Error()
+		return "could not connect to the " + kind + " server: " + errno.Error()
 	}
-	return "the request to the codec server failed"
+	return "the request to the " + kind + " server failed"
 }

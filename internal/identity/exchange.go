@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +37,11 @@ const (
 type ExchangeRefusedError struct{ error }
 
 // An ExchangeRateLimitedError is the error of a token exchange that the issuer rate-limited with an HTTP 429 status.
-type ExchangeRateLimitedError struct{ error }
+type ExchangeRateLimitedError struct {
+	error
+	// RetryAfter is the wait that the response's Retry-After header asks for, or 0 if it asks for none.
+	RetryAfter time.Duration
+}
 
 // TokenExchange returns a function that exchanges a caller's access token from a's issuer for a Temporal token, at the
 // token endpoint of the issuer's discovery document (RFC 8693), authenticating as e's client with a private key JWT
@@ -151,7 +156,7 @@ func (i *issuer) exchange(ctx context.Context, tokenURL string, form url.Values)
 	case resp.StatusCode != http.StatusOK:
 		err := fmt.Errorf("%s: %s: error %.*q: %.*q", tokenURL, resp.Status, maxLoggedChars, body.Error, maxLoggedChars, body.ErrorDescription)
 		if resp.StatusCode == http.StatusTooManyRequests {
-			return "", 0, ExchangeRateLimitedError{err}
+			return "", 0, ExchangeRateLimitedError{err, retryAfter(resp.Header.Get("Retry-After"))}
 		}
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			return "", 0, ExchangeRefusedError{err}
@@ -164,4 +169,16 @@ func (i *issuer) exchange(ctx context.Context, tokenURL string, form url.Values)
 	}
 	seconds, _ := body.ExpiresIn.(float64)
 	return body.AccessToken, time.Duration(seconds * float64(time.Second)), nil
+}
+
+// retryAfter returns the wait that a Retry-After header value asks for, in delta-seconds or as an HTTP date, or 0 if
+// the value is neither.
+func retryAfter(value string) time.Duration {
+	if seconds, err := strconv.Atoi(value); err == nil {
+		return max(time.Duration(seconds)*time.Second, 0)
+	}
+	if t, err := http.ParseTime(value); err == nil {
+		return max(time.Until(t), 0)
+	}
+	return 0
 }

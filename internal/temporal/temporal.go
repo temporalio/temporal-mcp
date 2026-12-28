@@ -24,10 +24,12 @@ import (
 	"go.temporal.io/cloud-sdk/cloudclient"
 	"go.temporal.io/sdk/client"
 	tlog "go.temporal.io/sdk/log"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
 	"github.com/temporalio/temporal-mcp/internal/identity"
@@ -220,13 +222,18 @@ func exchangeCredential(exchange func(context.Context, *identity.Caller) (string
 			return "", errors.New("no caller whose access token could be exchanged for a Temporal token")
 		}
 		token, err := exchange(ctx, caller)
+		var limited identity.ExchangeRateLimitedError
 		switch {
 		case err != nil && ctx.Err() != nil:
 			return "", status.FromContextError(ctx.Err()).Err()
 		case errors.As(err, new(identity.ExchangeRefusedError)):
 			return "", status.Error(codes.PermissionDenied, TokenExchangeFailed)
-		case errors.As(err, new(identity.ExchangeRateLimitedError)):
-			return "", status.Error(codes.ResourceExhausted, TokenExchangeFailed)
+		case errors.As(err, &limited):
+			st := status.New(codes.ResourceExhausted, TokenExchangeFailed)
+			if limited.RetryAfter > 0 {
+				st, _ = st.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(limited.RetryAfter)})
+			}
+			return "", st.Err()
 		case err != nil:
 			return "", status.Error(codes.Unavailable, TokenExchangeFailed)
 		}
@@ -314,7 +321,7 @@ func cloudOpsClient(t config.Target, name, clientVersion string, cred credential
 	o := cloudclient.Options{
 		APIKeyReader: apiKeyReader{},
 		UserAgent:    name + "/" + clientVersion,
-		// Its retries would hide a rate limit from the agent; the tools retry only an unavailable API themselves.
+		// The tools retry an unavailable or throttling API themselves, and its retries would multiply theirs.
 		DisableRetry: true,
 		GRPCDialOptions: []grpc.DialOption{
 			grpc.WithUnaryInterceptor(restrictToTool(t.Name, t.Namespace)),

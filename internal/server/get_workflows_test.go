@@ -466,6 +466,13 @@ func continueOnce(ctx workflow.Context, continued bool) (bool, error) {
 	return true, nil
 }
 
+func failFirstAttempt(ctx workflow.Context) error {
+	if workflow.GetInfo(ctx).Attempt == 1 {
+		return errors.New("first attempt")
+	}
+	return nil
+}
+
 func waitForSignal(ctx workflow.Context) error {
 	if err := workflow.SetQueryHandler(ctx, "greeting", func(greeting, name string) (string, error) { return greeting + ", " + name, nil }); err != nil {
 		return err
@@ -642,6 +649,17 @@ func TestToolsOnDevServer(t *testing.T) {
 		}
 		return p
 	}
+	stored := func(t *testing.T, value any) map[string]any {
+		return map[string]any{"handling": "passthrough", "encoding": "binary/zlib", "data": base64.StdEncoding.EncodeToString(encode(t, value).GetData())}
+	}
+	omitted := func(t *testing.T, reason, why string, value any) map[string]any {
+		f := map[string]any{"handling": "omitted", "reason": reason, "encoding": "binary/zlib", "size_bytes": float64(len(encode(t, value).GetData()))}
+		if why != "" {
+			f["error"] = why
+		}
+		return f
+	}
+	const unredacted = "could not connect to the redaction server: connection refused"
 	dev, err := fixture.StartDevServer(ctx, testsuite.DevServerOptions{ClientOptions: encoded, ExtraArgs: []string{
 		"--search-attribute", "OrderId=Keyword",
 		"--search-attribute", "SaInt=Int",
@@ -667,6 +685,7 @@ func TestToolsOnDevServer(t *testing.T) {
 
 	w := fixture.NewWorker(c)
 	w.RegisterWorkflow(continueOnce)
+	w.RegisterWorkflow(failFirstAttempt)
 	w.RegisterWorkflow(waitForSignal)
 	w.RegisterWorkflow(parentOfWaiting)
 	w.RegisterWorkflow(runHeartbeating)
@@ -1169,26 +1188,16 @@ func TestToolsOnDevServer(t *testing.T) {
 		})
 
 		t.Run("payload handling", func(t *testing.T) {
-			stored := func(value any) map[string]any {
-				return map[string]any{"handling": "passthrough", "encoding": "binary/zlib", "data": base64.StdEncoding.EncodeToString(encode(t, value).GetData())}
-			}
-			omitted := func(reason, why string, value any) map[string]any {
-				f := map[string]any{"handling": "omitted", "reason": reason, "encoding": "binary/zlib", "size_bytes": float64(len(encode(t, value).GetData()))}
-				if why != "" {
-					f["error"] = why
-				}
-				return f
-			}
-			const unauthorized, unredacted = "the codec server responded HTTP 401 Unauthorized", "could not connect to the redaction server: connection refused"
+			const unauthorized = "the codec server responded HTTP 401 Unauthorized"
 			result := map[string]string{"enrichment": "product-enriched:1", "payment": "payment-authorized:1"}
 			for _, tt := range []struct {
 				target       string
 				result, memo map[string]any
 			}{
-				{"dev-passthrough", stored(result), stored("gift")},
-				{"dev-omit", omitted("payload_handling", "", result), omitted("payload_handling", "", "gift")},
-				{"dev-unauthorized", omitted("decode_failed", unauthorized, result), omitted("decode_failed", unauthorized, "gift")},
-				{"dev-unredacted", omitted("redaction_failed", unredacted, result), omitted("redaction_failed", unredacted, "gift")},
+				{"dev-passthrough", stored(t, result), stored(t, "gift")},
+				{"dev-omit", omitted(t, "payload_handling", "", result), omitted(t, "payload_handling", "", "gift")},
+				{"dev-unauthorized", omitted(t, "decode_failed", unauthorized, result), omitted(t, "decode_failed", unauthorized, "gift")},
+				{"dev-unredacted", omitted(t, "redaction_failed", unredacted, result), omitted(t, "redaction_failed", unredacted, "gift")},
 			} {
 				t.Run(tt.target, func(t *testing.T) {
 					check(t, getRuns(t, tt.target, map[string]any{"workflow_id": "order-completed"})[0], map[string]any{
@@ -1837,9 +1846,8 @@ func TestToolsOnDevServer(t *testing.T) {
 
 		t.Run("payload handling", func(t *testing.T) {
 			a := attributes(historyEvents(callTool(t, "get_workflow_history", map[string]any{"target": "dev-omit", "workflow_id": "order-88231", "limit": 1}))[0])
-			stored := encode(t, fixture.OrderInput{OrderID: "88231", CatalogShouldFail: true, RetryIntervalSeconds: 1})
-			omitted := map[string]any{"handling": "omitted", "reason": "payload_handling", "encoding": "binary/zlib", "size_bytes": float64(len(stored.GetData()))}
-			if !reflect.DeepEqual(a["input"], []any{omitted}) || !reflect.DeepEqual(a["search_attributes"], map[string]any{"OrderId": "88231"}) {
+			input := omitted(t, "payload_handling", "", fixture.OrderInput{OrderID: "88231", CatalogShouldFail: true, RetryIntervalSeconds: 1})
+			if !reflect.DeepEqual(a["input"], []any{input}) || !reflect.DeepEqual(a["search_attributes"], map[string]any{"OrderId": "88231"}) {
 				t.Errorf("first event's input = %#v, search_attributes = %#v; want the input omitted with its encoding and size, and the search attributes decoded", a["input"], a["search_attributes"])
 			}
 		})
@@ -2859,7 +2867,7 @@ func TestToolsOnDevServer(t *testing.T) {
 		workflow := func(target, workflowType string) any {
 			return map[string]any{"type": workflowType, "task_queue": taskQueue(target, workflowType), "description": nil, "input_schema": nil}
 		}
-		readTools := []string{"check_connection", "count_workflows", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_workflows"}
+		readTools := []string{"check_connection", "count_workflows", "get_schedules", "get_task_queues", "get_workflow_history", "get_workflow_history_summary", "get_workflows", "list_available_targets", "list_search_attributes", "query_workflow", "search_schedules", "search_workflows"}
 		tests := []struct {
 			groups  []any
 			tools   []string
@@ -2971,6 +2979,321 @@ func TestToolsOnDevServer(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("schedules", func(t *testing.T) {
+		scheduled := fixture.OrderInput{OrderID: "scheduled", CatalogShouldFail: true, RetryIntervalSeconds: 3600}
+		orders, err := c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+			ID:   "orders-schedule",
+			Spec: client.ScheduleSpec{CronExpressions: []string{"30 9 1 1 * 2099"}},
+			Action: &client.ScheduleWorkflowAction{
+				ID:                       "scheduled-order",
+				Workflow:                 fixture.OrderWorkflow,
+				Args:                     []any{scheduled},
+				TaskQueue:                fixture.TaskQueue,
+				WorkflowExecutionTimeout: 24 * time.Hour,
+				RetryPolicy:              &temporal.RetryPolicy{InitialInterval: time.Second, BackoffCoefficient: 2, MaximumInterval: time.Minute, MaximumAttempts: 3, NonRetryableErrorTypes: []string{"OrderRejected"}},
+				Memo:                     map[string]any{"note": "nightly"},
+				TypedSearchAttributes:    temporal.NewSearchAttributes(temporal.NewSearchAttributeKeyKeyword("OrderId").ValueSet("scheduled")),
+			},
+			Overlap:       enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
+			CatchupWindow: 10 * time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		paused, err := c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+			ID: "paused-schedule",
+			Spec: client.ScheduleSpec{
+				Intervals:    []client.ScheduleIntervalSpec{{Every: time.Hour, Offset: 15 * time.Minute}},
+				StartAt:      time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
+				EndAt:        time.Date(2099, 12, 31, 0, 0, 0, 0, time.UTC),
+				TimeZoneName: "UTC",
+			},
+			Action:           &client.ScheduleWorkflowAction{ID: "paused-wait", Workflow: waitForSignal, TaskQueue: fixture.TaskQueue},
+			Overlap:          enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+			PauseOnFailure:   true,
+			Paused:           true,
+			Note:             "paused for maintenance",
+			RemainingActions: 3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := orders.Trigger(ctx, client.ScheduleTriggerOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := paused.Update(ctx, client.ScheduleUpdateOptions{DoUpdate: func(in client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			return &client.ScheduleUpdate{Schedule: &in.Description.Schedule}, nil
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		var ordersDesc, pausedDesc *client.ScheduleDescription
+		waitUntil(ctx, t, "the first triggered run to start and the clock to reach the next whole second, so the second run gets its own workflow ID", func() bool {
+			if ordersDesc, err = orders.Describe(ctx); err != nil {
+				t.Fatal(err)
+			}
+			return len(ordersDesc.Info.RecentActions) == 1 && !time.Now().Before(ordersDesc.Info.RecentActions[0].ActualTime.Truncate(time.Second).Add(time.Second))
+		})
+		if err := orders.Trigger(ctx, client.ScheduleTriggerOptions{Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(ctx, t, "the second triggered run to start and the update to apply", func() bool {
+			if ordersDesc, err = orders.Describe(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if pausedDesc, err = paused.Describe(ctx); err != nil {
+				t.Fatal(err)
+			}
+			return len(ordersDesc.Info.RecentActions) == 2 && pausedDesc.Info.LastUpdateAt.After(pausedDesc.Info.CreatedAt)
+		})
+		first, second := ordersDesc.Info.RecentActions[0], ordersDesc.Info.RecentActions[1]
+		// The scheduler does not track runs started under AllowAll, so it keeps showing them Running.
+		if err := c.TerminateWorkflow(ctx, second.StartWorkflowResult.WorkflowID, "", "stopped by test"); err != nil {
+			t.Fatal(err)
+		}
+		retried, err := c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+			ID:     "retried-schedule",
+			Spec:   client.ScheduleSpec{CronExpressions: []string{"0 0 1 1 * 2020"}},
+			Action: &client.ScheduleWorkflowAction{ID: "retried", Workflow: failFirstAttempt, TaskQueue: fixture.TaskQueue, RetryPolicy: &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 2}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := retried.Trigger(ctx, client.ScheduleTriggerOptions{Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL}); err != nil {
+			t.Fatal(err)
+		}
+		visible := func(schedule string, counts map[string]int64) bool {
+			for status, want := range counts {
+				n, err := c.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Query: "TemporalScheduledById = '" + schedule + "' AND ExecutionStatus = '" + status + "'"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n.GetCount() != want {
+					return false
+				}
+			}
+			return true
+		}
+
+		// Backfilling a range again reuses the workflow IDs of the first backfill's runs.
+		backfilled, err := c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+			ID:     "backfilled-schedule",
+			Spec:   client.ScheduleSpec{CronExpressions: []string{"0 0 1,2 1 * 2020"}},
+			Action: &client.ScheduleWorkflowAction{ID: "backfilled", Workflow: continueOnce, Args: []any{false}, TaskQueue: fixture.TaskQueue},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		backfill := func() {
+			t.Helper()
+			r := client.ScheduleBackfill{Start: time.Date(2019, 12, 31, 0, 0, 0, 0, time.UTC), End: time.Date(2020, 1, 3, 0, 0, 0, 0, time.UTC), Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL}
+			if err := backfilled.Backfill(ctx, client.ScheduleBackfillOptions{Backfill: []client.ScheduleBackfill{r}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		backfill()
+		waitUntil(ctx, t, "the first backfill's runs to continue as new and complete", func() bool {
+			return visible("backfilled-schedule", map[string]int64{"ContinuedAsNew": 2, "Completed": 2})
+		})
+		if err := backfilled.Update(ctx, client.ScheduleUpdateOptions{DoUpdate: func(in client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			in.Description.Schedule.Action = &client.ScheduleWorkflowAction{ID: "backfilled", Workflow: waitForSignal, TaskQueue: fixture.TaskQueue}
+			return &client.ScheduleUpdate{Schedule: &in.Description.Schedule}, nil
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		backfill()
+		var rerun []client.ScheduleActionResult
+		waitUntil(ctx, t, "the second backfill's runs to start", func() bool {
+			desc, err := backfilled.Describe(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rerun = desc.Info.RecentActions
+			return len(rerun) == 4
+		})
+		// The third run completes and is reset to before its signal, and the fourth is deleted.
+		reset, deleted := rerun[2].StartWorkflowResult.WorkflowID, rerun[3].StartWorkflowResult.WorkflowID
+		if _, err := c.WorkflowService().DeleteWorkflowExecution(ctx, &workflowservice.DeleteWorkflowExecutionRequest{Namespace: "default", WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: deleted}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SignalWorkflow(ctx, reset, "", "release", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.GetWorkflow(ctx, reset, "").Get(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+			Namespace:                 "default",
+			WorkflowExecution:         &commonpb.WorkflowExecution{WorkflowId: reset},
+			WorkflowTaskFinishEventId: 4,
+			RequestId:                 "backfilled-reset",
+			ResetReapplyExcludeTypes:  []enumspb.ResetReapplyExcludeType{enumspb.RESET_REAPPLY_EXCLUDE_TYPE_SIGNAL},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.TerminateWorkflow(ctx, reset, "", "stopped by test"); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(ctx, t, "Visibility to show how every run ended, and all four schedules and their seven starts", func() bool {
+			if !visible("orders-schedule", map[string]int64{"Running": 1, "Terminated": 1}) || !visible("retried-schedule", map[string]int64{"Failed": 1, "Completed": 1}) ||
+				!visible("backfilled-schedule", map[string]int64{"Running": 0, "Completed": 3, "Terminated": 1}) {
+				return false
+			}
+			iter, err := c.ScheduleClient().List(ctx, client.ScheduleListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, starts := 0, 0
+			for iter.HasNext() {
+				s, err := iter.Next()
+				if err != nil {
+					t.Fatal(err)
+				}
+				n, starts = n+1, starts+len(s.RecentActions)
+			}
+			return n == 4 && starts == 7
+		})
+		retriedRun, err := retried.Describe(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		at := func(t time.Time) any { return t.Format(time.RFC3339Nano) }
+		runOf := func(a client.ScheduleActionResult) map[string]any {
+			return map[string]any{"workflow_id": a.StartWorkflowResult.WorkflowID, "run_id": a.StartWorkflowResult.FirstExecutionRunID}
+		}
+		recentOf := func(a client.ScheduleActionResult, status string) any {
+			return map[string]any{"schedule_time": at(a.ScheduleTime), "actual_time": at(a.ActualTime), "start_workflow_result": runOf(a), "status": status}
+		}
+		ordersEntry := map[string]any{
+			"schedule_id": "orders-schedule", "workflow_type": "OrderWorkflow", "paused": false, "notes": "", "next_action_time": "2099-01-01T09:30:00Z",
+			"latest_action": recentOf(second, "Terminated"), "recent_action_counts": map[string]any{"Running": 1.0, "Terminated": 1.0}, "oldest_action_time": at(first.ActualTime),
+		}
+		pausedEntry := map[string]any{
+			"schedule_id": "paused-schedule", "workflow_type": "waitForSignal", "paused": true, "notes": "paused for maintenance", "next_action_time": "2099-01-01T00:15:00Z",
+			"latest_action": nil, "recent_action_counts": map[string]any{}, "oldest_action_time": nil,
+		}
+		backfilledRecent := []any{recentOf(rerun[0], "Completed"), recentOf(rerun[1], "Unknown"), recentOf(rerun[2], "Terminated"), recentOf(rerun[3], "Unknown")}
+		backfilledEntry := map[string]any{
+			"schedule_id": "backfilled-schedule", "workflow_type": "waitForSignal", "paused": false, "notes": "", "next_action_time": nil,
+			"latest_action": backfilledRecent[3], "recent_action_counts": map[string]any{"Completed": 1.0, "Terminated": 1.0, "Unknown": 2.0}, "oldest_action_time": at(rerun[0].ActualTime),
+		}
+		retriedAction := retriedRun.Info.RecentActions[0]
+		retriedEntry := map[string]any{
+			"schedule_id": "retried-schedule", "workflow_type": "failFirstAttempt", "paused": false, "notes": "", "next_action_time": nil,
+			"latest_action": recentOf(retriedAction, "Completed"), "recent_action_counts": map[string]any{"Completed": 1.0}, "oldest_action_time": at(retriedAction.ActualTime),
+		}
+		listed := map[any]any{}
+		name, args := "search_schedules", map[string]any{"target": "local", "page_size": 1}
+		for calls := 1; ; calls++ {
+			env := callTool(t, name, args)
+			for _, s := range env["result"].(map[string]any)["schedules"].([]any) {
+				listed[s.(map[string]any)["schedule_id"]] = s
+			}
+			if env["complete"] == true {
+				break
+			}
+			if calls == 5 {
+				t.Fatalf("still not complete after %d pages of 1", calls)
+			}
+			next := env["next_call"].(map[string]any)
+			name, args = next["name"].(string), next["arguments"].(map[string]any)
+			if args["target"] != "dev" {
+				t.Errorf("next_call target = %v, want the target's name, dev", args["target"])
+			}
+		}
+		if want := map[any]any{"orders-schedule": ordersEntry, "paused-schedule": pausedEntry, "backfilled-schedule": backfilledEntry, "retried-schedule": retriedEntry}; !reflect.DeepEqual(listed, want) {
+			t.Errorf("listed schedules = %#v, want %#v", listed, want)
+		}
+		if got := callTool(t, "search_schedules", map[string]any{"target": "dev", "query": "TemporalSchedulePaused = true"})["result"]; !reflect.DeepEqual(got, map[string]any{"schedules": []any{pausedEntry}}) {
+			t.Errorf("paused schedules = %#v, want only paused-schedule", got)
+		}
+
+		span := func(start, end float64) any { return map[string]any{"start": start, "end": end, "step": 1.0} }
+		wantOrders := map[string]any{
+			"spec": map[string]any{
+				"structured_calendar": []any{map[string]any{
+					"second": []any{span(0, 0)}, "minute": []any{span(30, 30)}, "hour": []any{span(9, 9)}, "day_of_month": []any{span(1, 1)},
+					"month": []any{span(1, 1)}, "year": []any{span(2099, 2099)}, "day_of_week": []any{span(0, 6)}, "comment": "",
+				}},
+				"interval": []any{}, "exclude_structured_calendar": []any{}, "start_time": nil, "end_time": nil, "jitter": "0s", "timezone_name": "",
+			},
+			"action": map[string]any{
+				"workflow_id":                "scheduled-order",
+				"workflow_type":              "OrderWorkflow",
+				"task_queue":                 fixture.TaskQueue,
+				"input":                      []any{decoded(map[string]any{"order_id": "scheduled", "catalog_should_fail": true, "retry_interval_seconds": 3600.0})},
+				"workflow_execution_timeout": "86400s",
+				"workflow_run_timeout":       "0s",
+				"workflow_task_timeout":      "0s",
+				"retry_policy":               map[string]any{"initial_interval": "1s", "backoff_coefficient": 2.0, "maximum_interval": "60s", "maximum_attempts": 3.0, "non_retryable_error_types": []any{"OrderRejected"}},
+				"memo":                       map[string]any{"note": decoded("nightly")},
+				"search_attributes":          map[string]any{"OrderId": "scheduled"},
+			},
+			"policies": map[string]any{"overlap_policy": "Skip", "catchup_window": "600s", "pause_on_failure": false, "keep_original_workflow_id": false},
+			"state":    map[string]any{"paused": false, "notes": "", "limited_actions": false, "remaining_actions": 0.0},
+			"info": map[string]any{
+				"action_count": 2.0, "missed_catchup_window": 0.0, "overlap_skipped": 0.0, "buffer_dropped": 0.0, "buffer_size": 0.0,
+				"recent_actions":      []any{recentOf(first, "Running"), recentOf(second, "Terminated")},
+				"future_action_times": []any{"2099-01-01T09:30:00Z"},
+				"create_time":         at(ordersDesc.Info.CreatedAt),
+				"update_time":         nil,
+			},
+		}
+		wantPaused := map[string]any{
+			"spec": map[string]any{
+				"structured_calendar": []any{}, "interval": []any{map[string]any{"interval": "3600s", "phase": "900s"}}, "exclude_structured_calendar": []any{},
+				"start_time": "2099-01-01T00:00:00Z", "end_time": "2099-12-31T00:00:00Z", "jitter": "0s", "timezone_name": "UTC",
+			},
+			"action": map[string]any{
+				"workflow_id": "paused-wait", "workflow_type": "waitForSignal", "task_queue": fixture.TaskQueue, "input": []any{},
+				"workflow_execution_timeout": "0s", "workflow_run_timeout": "0s", "workflow_task_timeout": "0s", "retry_policy": nil, "memo": map[string]any{}, "search_attributes": map[string]any{},
+			},
+			"policies": map[string]any{"overlap_policy": "AllowAll", "catchup_window": "31536000s", "pause_on_failure": true, "keep_original_workflow_id": false},
+			"state":    map[string]any{"paused": true, "notes": "paused for maintenance", "limited_actions": true, "remaining_actions": 3.0},
+			"info": map[string]any{
+				"action_count": 0.0, "missed_catchup_window": 0.0, "overlap_skipped": 0.0, "buffer_dropped": 0.0, "buffer_size": 0.0, "recent_actions": []any{},
+				"future_action_times": []any{"2099-01-01T00:15:00Z", "2099-01-01T01:15:00Z", "2099-01-01T02:15:00Z"},
+				"create_time":         at(pausedDesc.Info.CreatedAt),
+				"update_time":         at(pausedDesc.Info.LastUpdateAt),
+			},
+		}
+		env := callTool(t, "get_schedules", map[string]any{"target": "local", "schedule_ids": []any{"orders-schedule", "paused-schedule", "no-such-schedule", "backfilled-schedule"}})
+		if env["target"] != "dev" || env["complete"] != true || env["next_call"] != nil {
+			t.Errorf("envelope = %#v, want target dev, complete true and next_call null", env)
+		}
+		entries := env["result"].([]any)
+		if len(entries) != 4 {
+			t.Fatalf("get_schedules = %#v, want 4 entries", entries)
+		}
+		if want := []any{
+			map[string]any{"schedule_id": "orders-schedule", "schedule": wantOrders, "error": nil},
+			map[string]any{"schedule_id": "paused-schedule", "schedule": wantPaused, "error": nil},
+		}; !reflect.DeepEqual(entries[:2], want) {
+			t.Errorf("get_schedules = %#v\nwant %#v", entries[:2], want)
+		}
+		missing := entries[2].(map[string]any)
+		if e, _ := missing["error"].(map[string]any); missing["schedule_id"] != "no-such-schedule" || missing["schedule"] != nil || e["code"] != "not_found" {
+			t.Errorf("entry for no-such-schedule = %#v, want error not_found and no schedule", missing)
+		}
+		if got := entries[3].(map[string]any)["schedule"].(map[string]any)["info"].(map[string]any)["recent_actions"]; !reflect.DeepEqual(got, backfilledRecent) {
+			t.Errorf("backfilled-schedule's recent_actions = %#v\nwant %#v", got, backfilledRecent)
+		}
+
+		for _, tt := range []struct {
+			target      string
+			input, memo any
+		}{
+			{"dev-passthrough", stored(t, scheduled), stored(t, "nightly")},
+			{"dev-omit", omitted(t, "payload_handling", "", scheduled), omitted(t, "payload_handling", "", "nightly")},
+			{"dev-unredacted", omitted(t, "redaction_failed", unredacted, scheduled), omitted(t, "redaction_failed", unredacted, "nightly")},
+		} {
+			a := callTool(t, "get_schedules", map[string]any{"target": tt.target, "schedule_ids": []any{"orders-schedule"}})["result"].([]any)[0].(map[string]any)["schedule"].(map[string]any)["action"].(map[string]any)
+			if !reflect.DeepEqual(a["input"], []any{tt.input}) || !reflect.DeepEqual(a["memo"], map[string]any{"note": tt.memo}) {
+				t.Errorf("%s: input = %#v, memo = %#v; want %#v and note %#v", tt.target, a["input"], a["memo"], tt.input, tt.memo)
+			}
 		}
 	})
 }

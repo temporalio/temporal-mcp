@@ -14,14 +14,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.temporal.io/cloud-sdk/api/cloudservice/v1"
 	namespacepb "go.temporal.io/cloud-sdk/api/namespace/v1"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
 	"github.com/temporalio/temporal-mcp/internal/temporal"
@@ -170,7 +169,7 @@ func TestListSearchAttributesOnCloud(t *testing.T) {
 
 	t.Run("rate limited", func(t *testing.T) {
 		fake.mu.Lock()
-		fake.calls, fake.err = nil, status.Error(codes.ResourceExhausted, "rate limit exceeded")
+		fake.calls, fake.err = nil, throttledFor("rate limit exceeded", time.Minute)
 		fake.mu.Unlock()
 		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_search_attributes", Arguments: map[string]any{"target": "cloud"}})
 		if err != nil {

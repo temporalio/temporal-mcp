@@ -42,9 +42,10 @@ type Config struct {
 	// Authorization decides which tools each caller may use on which targets. A config file with targets must
 	// have it with Auth and must not have it without.
 	Authorization *Authorization `yaml:"authorization"`
-	// TokenExchange is the token_exchange section of a token exchange config file, whose Auth checks the section's
-	// access tokens and whose Targets are its namespaces entries, each with the entry's address if it has one. A tool
-	// call may name any Temporal Cloud namespace, and Temporal Cloud decides whether the caller may use it.
+	// TokenExchange is the token_exchange section of a token exchange config file, whose Targets are its namespaces
+	// entries, each with the entry's address if it has one. Over HTTP, Auth checks the section's access tokens. With
+	// --stdio, Auth is nil and the server signs in to Temporal Cloud itself. A tool call may name any Temporal Cloud
+	// namespace, and Temporal Cloud decides whether the caller may use it.
 	TokenExchange *TokenExchange `yaml:"-"`
 }
 
@@ -147,7 +148,8 @@ type Auth struct {
 	AuthorizationServer string `yaml:"authorization_server"`
 }
 
-const temporalCloudIssuer = "https://login.tmprl.cloud/"
+// TemporalCloudIssuer is the issuer of Temporal Cloud's access tokens.
+const TemporalCloudIssuer = "https://login.tmprl.cloud/"
 
 // NamespaceID matches a Temporal Cloud namespace ID: the namespace's name, a dot and its account ID.
 var NamespaceID = regexp.MustCompile(`^[a-z][a-z0-9-]*[a-z0-9]\.[a-z0-9]+$`)
@@ -184,7 +186,8 @@ type tokenExchangeFile struct {
 
 // TokenExchange makes the server accept access tokens from Temporal Cloud's issuer, checked as Auth's are, against
 // RequiredScopes and with Resource as the audience, and exchange each one for a Temporal token (RFC 8693),
-// authenticating to the issuer as ClientID with a private key JWT (RFC 7523).
+// authenticating to the issuer as ClientID with a private key JWT (RFC 7523). With --stdio, it has none of these
+// fields, and the server signs in to Temporal Cloud as the user instead.
 type TokenExchange struct {
 	Resource       string   `yaml:"resource"`
 	RequiredScopes []string `yaml:"required_scopes"`
@@ -365,7 +368,7 @@ func (s *Secret) Read() (string, error) {
 }
 
 // CheckSecrets reads every secret in c once: each target's api_key, each
-// codec's authorization_header and the token exchange's private_key. It fails if
+// codec's authorization_header and, over HTTP, the token exchange's private_key. It fails if
 // an environment variable is unset or empty, a file cannot be read or is empty, or
 // the private_key is not a PEM RSA private key, and reports every such secret.
 // Parse and ParseStdio read no secrets, so the server calls CheckSecrets after
@@ -386,7 +389,7 @@ func (c *Config) CheckSecrets() error {
 			}
 		}
 	}
-	if c.TokenExchange != nil {
+	if c.TokenExchange != nil && c.Auth != nil {
 		if _, err := c.TokenExchange.LoadKey(); err != nil {
 			errs = append(errs, fmt.Errorf("token_exchange: private_key: %w", err))
 		}
@@ -399,19 +402,21 @@ func (c *Config) CheckSecrets() error {
 // against dir.
 func Parse(data []byte, dir string) (*Config, error) {
 	if hasTokenExchange(data) {
-		return parseTokenExchange(data, dir)
+		return parseTokenExchange(data, dir, false)
 	}
 	return decode(data, dir, func(c *Config, _ *keyNodes) error { return errors.Join(c.validateHTTP(), nonStringRuleValues(data)) })
 }
 
 // ParseStdio returns the validated configuration in data, the contents of a
 // YAML config file, for serving MCP over stdin and stdout, which must not have
-// the sections that configure HTTP, with its relative file paths resolved against dir.
+// the keys that configure HTTP, with its relative file paths resolved against dir.
 func ParseStdio(data []byte, dir string) (*Config, error) {
 	if hasTokenExchange(data) {
-		return nil, errors.New("token_exchange: not allowed with --stdio, which serves MCP over stdin and stdout rather than HTTP; run without --stdio")
+		return parseTokenExchange(data, dir, true)
 	}
-	return decode(data, dir, func(_ *Config, k *keyNodes) error { return httpOnlyKeys(k) })
+	return decode(data, dir, func(_ *Config, k *keyNodes) error {
+		return httpOnlyKeys(&k.settingsKeyNodes, namedNode{"auth", k.Auth}, namedNode{"authorization", k.Authorization})
+	})
 }
 
 // hasTokenExchange reports whether data, the contents of a config file, has a top-level token_exchange key.
@@ -506,12 +511,19 @@ func decode(data []byte, dir string, validate func(*Config, *keyNodes) error) (*
 }
 
 // parseTokenExchange returns the validated configuration in data, the contents of a token exchange config file, with
-// its relative file paths resolved against dir.
-func parseTokenExchange(data []byte, dir string) (*Config, error) {
+// its relative file paths resolved against dir, for serving MCP over stdin and stdout if stdio is set, and otherwise
+// over HTTP.
+func parseTokenExchange(data []byte, dir string, stdio bool) (*Config, error) {
 	var f tokenExchangeFile
 	var keys struct {
 		settingsKeyNodes `yaml:",inline"`
-		Namespaces       map[string]struct {
+		TokenExchange    struct {
+			Resource       yaml.Node `yaml:"resource"`
+			RequiredScopes yaml.Node `yaml:"required_scopes"`
+			ClientID       yaml.Node `yaml:"client_id"`
+			PrivateKey     yaml.Node `yaml:"private_key"`
+		} `yaml:"token_exchange"`
+		Namespaces map[string]struct {
 			PayloadRedactionServer yaml.Node          `yaml:"payload_redaction_server"`
 			Workflows              []workflowKeyNodes `yaml:"workflows"`
 		} `yaml:"namespaces"`
@@ -525,13 +537,22 @@ func parseTokenExchange(data []byte, dir string) (*Config, error) {
 	if err := f.emptyPresentSections(&keys.settingsKeyNodes); err != nil {
 		return nil, err
 	}
-	cfg := &Config{Settings: f.Settings, Auth: &Auth{Resource: e.Resource, Issuer: temporalCloudIssuer, Audience: e.Resource, RequiredScopes: e.RequiredScopes}, TokenExchange: e}
-	errs := append(f.validateHTTP(true), cfg.Auth.validate("token_exchange")...)
-	if strings.TrimSpace(e.ClientID) == "" {
-		errs = append(errs, errors.New("token_exchange: client_id is required"))
-	}
-	if err := validateSecret("token_exchange: private_key", &e.PrivateKey); err != nil {
-		errs = append(errs, err)
+	cfg := &Config{Settings: f.Settings, TokenExchange: e}
+	var errs []error
+	if stdio {
+		// The server signs in itself rather than exchanging the access tokens of HTTP callers.
+		k := keys.TokenExchange
+		errs = append(errs, httpOnlyKeys(&keys.settingsKeyNodes, namedNode{"token_exchange: resource", k.Resource}, namedNode{"token_exchange: required_scopes", k.RequiredScopes},
+			namedNode{"token_exchange: client_id", k.ClientID}, namedNode{"token_exchange: private_key", k.PrivateKey}))
+	} else {
+		cfg.Auth = &Auth{Resource: e.Resource, Issuer: TemporalCloudIssuer, Audience: e.Resource, RequiredScopes: e.RequiredScopes}
+		errs = append(f.validateHTTP(true), cfg.Auth.validate("token_exchange")...)
+		if strings.TrimSpace(e.ClientID) == "" {
+			errs = append(errs, errors.New("token_exchange: client_id is required"))
+		}
+		if err := validateSecret("token_exchange: private_key", &e.PrivateKey); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	var entries []aliased
 	for _, id := range slices.Sorted(maps.Keys(f.Namespaces)) {
@@ -712,15 +733,18 @@ func emptyListIfPresent[T any](list *[]T, key yaml.Node) {
 	}
 }
 
-// httpOnlyKeys rejects the sections that configure HTTP, and the codecs'
-// passthrough_headers, which copy headers of HTTP requests; serving MCP over
-// stdio has no use for them.
-func httpOnlyKeys(k *keyNodes) error {
+// A namedNode is a key's YAML node, with the name that errors give the key.
+type namedNode struct {
+	name string
+	node yaml.Node
+}
+
+// httpOnlyKeys rejects listen, listen_tls, the codecs' passthrough_headers, which
+// copy headers of HTTP requests, and the keys in more; serving MCP over stdio has
+// no use for any of them.
+func httpOnlyKeys(k *settingsKeyNodes, more ...namedNode) error {
 	var keys []string
-	for _, key := range []struct {
-		name string
-		node yaml.Node
-	}{{"listen", k.Listen}, {"listen_tls", k.ListenTLS}, {"auth", k.Auth}, {"authorization", k.Authorization}} {
+	for _, key := range append([]namedNode{{"listen", k.Listen}, {"listen_tls", k.ListenTLS}}, more...) {
 		if key.node.Kind != 0 {
 			keys = append(keys, key.name)
 		}

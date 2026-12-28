@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
+	"github.com/temporalio/temporal-mcp/internal/payload"
 	"github.com/temporalio/temporal-mcp/internal/server"
+	"github.com/temporalio/temporal-mcp/internal/temporal"
 )
 
 // configPollInterval is how often --watch-config reads the config file.
@@ -53,9 +55,10 @@ func watchConfig(ctx context.Context, read func() ([]byte, error), data []byte, 
 }
 
 // reloadConfig returns watchConfig's reload function, which parses the contents,
-// refuses a change to a restart-only field, gives s the config with new clients
-// and stores it in current, logging the outcome.
-func reloadConfig(s *server.Server, current *atomic.Pointer[config.Config], parse func([]byte) (*config.Config, error), mcpTransport string, logger *slog.Logger) func([]byte, error) {
+// refuses a change to a restart-only field, gives s the config with the clients
+// and payload renderer that open returns for it, and stores it in current,
+// logging the outcome.
+func reloadConfig(s *server.Server, current *atomic.Pointer[config.Config], parse func([]byte) (*config.Config, error), open func(*config.Config) (*temporal.Clients, *payload.Renderer, error), logger *slog.Logger) func([]byte, error) {
 	apply := func(data []byte) error {
 		prev := current.Load()
 		cfg, err := parse(data)
@@ -65,7 +68,7 @@ func reloadConfig(s *server.Server, current *atomic.Pointer[config.Config], pars
 		if err := checkRestartOnly(prev, cfg); err != nil {
 			return err
 		}
-		clients, payloads, err := openTargets(cfg, mcpTransport, logger)
+		clients, payloads, err := open(cfg)
 		if err != nil {
 			return err
 		}

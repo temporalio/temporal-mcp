@@ -132,7 +132,7 @@ func rpcErrorMessage(err error, t *config.Target, p *peer.Peer, server string) s
 	reached := p.Addr != nil
 	// Errors raised before a call reaches the server name its address, which results must not reveal.
 	switch {
-	case st.Message() == temporal.TokenExchangeFailed:
+	case temporal.UserTokenFailed(st.Message()):
 		return st.Message()
 	// Under TLS 1.3 a server rejects a client certificate after the client's side of the handshake, as a remote TLS alert.
 	case code == codes.Unavailable && !reached && (strings.Contains(st.Message(), "authentication handshake failed") || strings.Contains(st.Message(), "remote error: tls:")):

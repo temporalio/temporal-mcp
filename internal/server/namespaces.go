@@ -30,8 +30,8 @@ var listAvailableTargetsRPCs = []string{cloudservice.CloudService_GetNamespaces_
 var namespaceAddress = func(id string) string { return id + ".tmprl.cloud:7233" }
 
 // cloudNamespaces finds a tool call's targets among the Temporal Cloud namespaces, with the settings that a token
-// exchange config gives them. A tool call goes to the namespace it names with the caller's own Temporal token, and
-// Temporal Cloud decides whether the caller may use it.
+// exchange config gives them. A tool call goes to the namespace it names with the caller's own Temporal token, or with
+// --stdio the token of the user the server signs in as, and Temporal Cloud decides whether the caller may use it.
 type cloudNamespaces struct{}
 
 // name returns arg if it is a namespace ID, and otherwise the name of the namespace that has the alias arg in cfg.
@@ -44,8 +44,12 @@ func (cloudNamespaces) name(cfg *config.Config, arg string) (string, bool) {
 
 // view returns sn narrowed for the tool call req: its one target is the namespace that name finds for req's target
 // argument, and has a client. It returns sn if req has no target argument, and sn narrowed to no targets if the
-// argument names no namespace.
+// argument names no namespace. With --stdio, it first waits for the server to sign in, if it has no login, since a
+// sign-in outlasts the timeout of a Temporal call.
 func (c cloudNamespaces) view(ctx context.Context, sn *snapshot, req *mcp.CallToolRequest) (*snapshot, error) {
+	if err := sn.clients.SignIn(ctx); err != nil {
+		return nil, temporalError(err, &config.Target{}, &peer.Peer{}, cloudOpsAPI)
+	}
 	arg := targetArgument(req)
 	if arg == nil {
 		return sn, nil
@@ -77,8 +81,8 @@ func namespaceTarget(cfg *config.Config, id string) config.Target {
 // list returns the namespaces that listNamespaces returns, less those whose DescribeNamespace call fails. It logs each
 // failure other than a denial, and returns the first as a toolError that names its namespace. Its error, with which it
 // logs nothing, is that of GetNamespaces, ctx's if ctx is done once the DescribeNamespace calls return, or else that of
-// a DescribeNamespace call for which the caller's access token could not be exchanged. That failure is the caller's
-// and not the namespace's, so it also stops the other calls.
+// a DescribeNamespace call that got no Temporal token, as temporal.UserTokenFailed describes. That failure is the
+// caller's and not the namespace's, so it also stops the other calls.
 func (c cloudNamespaces) list(ctx context.Context, sn *snapshot, logger *slog.Logger) ([]config.Target, *toolError, error) {
 	listed, err := listNamespaces(ctx, sn)
 	if err != nil {
@@ -120,7 +124,7 @@ func (c cloudNamespaces) list(ctx context.Context, sn *snapshot, logger *slog.Lo
 				errs[i] = temporalError(err, t, &peer.Peer{}, temporalServer)
 				return
 			}
-			if errs[i] = c.checkRead(ctx, clients, t); exchangeFailed(errs[i]) {
+			if errs[i] = c.checkRead(ctx, clients, t); userTokenFailed(errs[i]) {
 				stop()
 			}
 		})
@@ -129,7 +133,7 @@ func (c cloudNamespaces) list(ctx context.Context, sn *snapshot, logger *slog.Lo
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if i := slices.IndexFunc(errs, exchangeFailed); i >= 0 {
+	if i := slices.IndexFunc(errs, userTokenFailed); i >= 0 {
 		return nil, nil, errs[i]
 	}
 	var readable []config.Target
@@ -180,11 +184,10 @@ func listNamespaces(ctx context.Context, sn *snapshot) ([]config.Target, error) 
 	}
 }
 
-// exchangeFailed reports whether err is the tool error of a call for which the caller's access token could not be
-// exchanged for a Temporal token.
-func exchangeFailed(err error) bool {
+// userTokenFailed reports whether err is the tool error of a call that got no Temporal token.
+func userTokenFailed(err error) bool {
 	var te *toolError
-	return errors.As(err, &te) && te.Message == temporal.TokenExchangeFailed
+	return errors.As(err, &te) && temporal.UserTokenFailed(te.Message)
 }
 
 func (cloudNamespaces) checkRead(ctx context.Context, clients *temporal.Clients, t *config.Target) error {

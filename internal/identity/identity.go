@@ -2,7 +2,7 @@
 // access tokens of MCP requests, serves the protected resource metadata that
 // tells clients where to get them, carries the verified caller to the code
 // that serves the requests, and exchanges a caller's access token for a Temporal
-// token.
+// token. With --stdio, it instead signs the server in to Temporal Cloud as the user.
 package identity
 
 import (
@@ -222,11 +222,16 @@ type call struct {
 }
 
 func (i *issuer) startCall(f func() error) *call {
+	return startCall(i.logger.With("issuer", i.url), "fetch from issuer", f)
+}
+
+// startCall runs f as a call on a goroutine of its own, logging a panic in f to logger as one of what.
+func startCall(logger *slog.Logger, what string, f func() error) *call {
 	c := &call{done: make(chan struct{}), started: time.Now()}
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				i.logger.Error("fetch from issuer panicked", "issuer", i.url, "error", fmt.Sprintf("panic: %v\n%s", r, debug.Stack()))
+				logger.Error(what+" panicked", "error", fmt.Sprintf("panic: %v\n%s", r, debug.Stack()))
 				c.err = fmt.Errorf("panic: %v", r)
 			}
 			c.finished = time.Now()

@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,16 +17,22 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc/oidctest"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"golang.org/x/oauth2"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
 )
@@ -777,5 +785,308 @@ func TestRequireTokenFetchPanic(t *testing.T) {
 		if w := request(context.Background(), h, idp.sign(t, idp.claims())); w.Code != http.StatusInternalServerError || idp.count(path) != fetches {
 			t.Errorf("request within the retry interval after a panic fetching %s: status = %d, %d new fetches; want 500 and none", path, w.Code, idp.count(path)-fetches)
 		}
+	}
+}
+
+func TestSignIn(t *testing.T) {
+	// The login file is in the user's config directory, which is under HOME.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	path, err := loginPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	redirect := "http://" + addr + "/callback"
+	ln.Close()
+
+	// The authorization server issues access-N and refresh-N as the Nth token, refuses refresh tokens once
+	// refuseRefresh is set, fails refresh grants with a long 503 page once failRefresh is set, and refuses authorization
+	// codes once refuseCode is set.
+	var (
+		mu            sync.Mutex
+		challenges    = map[string]string{}
+		grants        []string
+		issued        int
+		refuseRefresh bool
+		failRefresh   bool
+		refuseCode    bool
+	)
+	as := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path == "/authorize" {
+			q := r.URL.Query()
+			for k, v := range (url.Values{"client_id": {signInClientID}, "response_type": {"code"}, "redirect_uri": {redirect}, "scope": {"user offline_access"}, "audience": {temporalAudience}, "code_challenge_method": {"S256"}}) {
+				if !reflect.DeepEqual(q[k], v) {
+					t.Errorf("authorization URL %s = %q, want %q", k, q[k], v)
+				}
+			}
+			code := fmt.Sprintf("code-%d", len(challenges)+1)
+			challenges[code] = q.Get("code_challenge")
+			http.Redirect(w, r, redirect+"?"+url.Values{"code": {code}, "state": {q.Get("state")}}.Encode(), http.StatusFound)
+			return
+		}
+		if err := r.ParseForm(); err != nil || r.PostForm.Get("client_id") != signInClientID {
+			t.Errorf("token request form = %v, %v; want client_id %s", r.PostForm, err, signInClientID)
+		}
+		f := r.PostForm
+		grants = append(grants, f.Get("grant_type"))
+		switch verifier := sha256.Sum256([]byte(f.Get("code_verifier"))); {
+		case f.Get("grant_type") == "authorization_code" && (f.Get("redirect_uri") != redirect || base64.RawURLEncoding.EncodeToString(verifier[:]) != challenges[f.Get("code")]):
+			t.Errorf("authorization code request %v does not match its authorization URL", f)
+		case f.Get("grant_type") == "refresh_token" && f.Get("refresh_token") != fmt.Sprintf("refresh-%d", issued):
+			t.Errorf("refresh token = %q, want the last one issued", f.Get("refresh_token"))
+		case f.Get("grant_type") == "refresh_token" && failRefresh:
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, "<html>"+strings.Repeat("x", 2*maxLoggedChars)+"</html>")
+			return
+		case f.Get("grant_type") == "authorization_code" && refuseCode:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"invalid_grant"}`)
+			return
+		case f.Get("grant_type") == "refresh_token" && refuseRefresh:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		issued++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"access_token":"access-%d","refresh_token":"refresh-%d","token_type":"Bearer","expires_in":3600}`, issued, issued)
+	}))
+	t.Cleanup(as.Close)
+
+	// The browser follows the sign-in URL, which the authorization server redirects back to the server.
+	var opened atomic.Int32
+	pages := make(chan string, 1)
+	browser := func(u string) error {
+		opened.Add(1)
+		go func() {
+			resp, err := http.Get(u)
+			if err != nil {
+				pages <- err.Error()
+				return
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			pages <- string(body)
+		}()
+		return nil
+	}
+	noBrowser := func(string) error {
+		t.Error("opened a browser, want no sign-in")
+		return nil
+	}
+	var stderr strings.Builder
+	start := func(open func(string) error) *SignIn {
+		s := NewSignIn(&stderr, slog.New(slog.DiscardHandler))
+		s.conf.Endpoint.AuthURL, s.conf.Endpoint.TokenURL, s.conf.RedirectURL, s.open = as.URL+"/authorize", as.URL+"/oauth/token", redirect, open
+		return s
+	}
+	saved := func() *oauth2.Token {
+		var token *oauth2.Token
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = json.Unmarshal(data, &token)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	expire := func() {
+		token := saved()
+		token.Expiry = time.Now().Add(-time.Second)
+		if err := save(token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(step string, s *SignIn, want string, wantGrants ...string) {
+		t.Helper()
+		if got, err := s.Token(t.Context()); got != want || err != nil {
+			t.Errorf("%s: token = %q, %v; want %q", step, got, err, want)
+		}
+		if got := saved().AccessToken; got != want {
+			t.Errorf("%s: saved access token = %q, want %q", step, got, want)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(grants, wantGrants) {
+			t.Errorf("%s: token requests = %v, want %v", step, grants, wantGrants)
+		}
+	}
+
+	// Concurrent first calls share one sign-in, which opens one page and saves the token for the user alone.
+	first := start(browser)
+	tokens := make([]string, 3)
+	var wg sync.WaitGroup
+	for i := range tokens {
+		wg.Go(func() { tokens[i], _ = first.Token(t.Context()) })
+	}
+	wg.Wait()
+	if want := []string{"access-1", "access-1", "access-1"}; !slices.Equal(tokens, want) {
+		t.Errorf("first calls: tokens = %q, want %q", tokens, want)
+	}
+	check("first calls", first, "access-1", "authorization_code")
+	if page := <-pages; opened.Load() != 1 || !strings.Contains(page, "Signed in to Temporal Cloud") {
+		t.Errorf("first calls opened %d pages, the last showing %q; want 1 page that says the user is signed in", opened.Load(), page)
+	}
+	if !strings.Contains(stderr.String(), as.URL+"/authorize?") {
+		t.Errorf("stderr = %q, want the sign-in URL", stderr.String())
+	}
+	for p, want := range map[string]os.FileMode{path: 0o600, filepath.Dir(path): 0o700} {
+		if info, err := os.Stat(p); err != nil || info.Mode().Perm() != want {
+			t.Errorf("%s: stat = %v, %v; want mode %v", p, info, err, want)
+		}
+	}
+
+	check("fresh start", start(noBrowser), "access-1", "authorization_code")
+	expire()
+	check("expired access token", start(noBrowser), "access-2", "authorization_code", "refresh_token")
+
+	// A refresh that fails without a refusal, such as one made offline, fails the call with a short error, keeps the
+	// login and opens no page, and the next call refreshes again.
+	expire()
+	failRefresh = true
+	transient := start(noBrowser)
+	if _, err := transient.Token(t.Context()); err == nil || !strings.Contains(err.Error(), "call again to retry") || len(err.Error()) > maxLoggedChars || errors.As(err, new(SignInRefusedError)) {
+		t.Errorf("failed refresh: token error = %v, want a retryable one of at most %d characters that says to call again", err, maxLoggedChars)
+	}
+	if got := saved().RefreshToken; got != "refresh-2" {
+		t.Errorf("failed refresh: saved refresh token = %q, want refresh-2", got)
+	}
+	failRefresh = false
+	check("refresh after a transient failure", transient, "access-3", "authorization_code", "refresh_token", "refresh_token", "refresh_token")
+
+	expire()
+	refuseRefresh = true
+	check("refused refresh", start(browser), "access-4", "authorization_code", "refresh_token", "refresh_token", "refresh_token", "refresh_token", "authorization_code")
+	<-pages
+
+	// When the token endpoint refuses the code, the page says so, the login stays as it was, and the next call signs in again.
+	before := saved().AccessToken
+	expire()
+	refuseCode = true
+	refusedCode := start(browser)
+	if _, err := refusedCode.Token(t.Context()); !errors.As(err, new(SignInRefusedError)) {
+		t.Errorf("refused code: token error = %v, want a SignInRefusedError", err)
+	}
+	if page := <-pages; !strings.Contains(page, "Signing in to Temporal Cloud failed") || !strings.Contains(page, "call the tool again") {
+		t.Errorf("refused code: page = %q, want one that says the sign-in failed and to call the tool again", page)
+	}
+	if got := saved().AccessToken; got != before {
+		t.Errorf("refused code: saved access token = %q, want %q", got, before)
+	}
+	refuseCode = false
+	check("sign-in after a refused code", refusedCode, "access-5", "authorization_code", "refresh_token", "refresh_token", "refresh_token", "refresh_token", "authorization_code", "refresh_token", "authorization_code", "refresh_token", "authorization_code")
+	<-pages
+
+	// Pages that return with another state, such as an earlier sign-in's, get an error page and leave the sign-in
+	// waiting for its own page, and their codes go unused.
+	expire()
+	stale := start(func(u string) error {
+		for _, q := range []string{"code=code-1&state=earlier", "code=code-1", "error=access_denied&state=earlier"} {
+			resp, err := http.Get(redirect + "?" + q)
+			if err != nil {
+				t.Error(err)
+				continue
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "earlier sign-in") {
+				t.Errorf("page that returns with %s: %s %q, want %d and a page about an earlier sign-in", q, resp.Status, body, http.StatusBadRequest)
+			}
+		}
+		return browser(u)
+	})
+	check("stale pages", stale, "access-6", "authorization_code", "refresh_token", "refresh_token", "refresh_token", "refresh_token", "authorization_code", "refresh_token", "authorization_code", "refresh_token", "authorization_code", "refresh_token", "authorization_code")
+	<-pages
+
+	// While another program holds the port that the sign-in page returns to, the call fails, and the next one starts over.
+	expire()
+	held, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := start(browser)
+	if _, err := blocked.Token(t.Context()); err == nil || !strings.Contains(err.Error(), "another temporal-mcp that is signing in") || errors.As(err, new(SignInRefusedError)) {
+		t.Errorf("port held: token error = %v, want a retryable one that says another program may be using the port", err)
+	}
+	held.Close()
+	check("port freed", blocked, "access-7", "authorization_code", "refresh_token", "refresh_token", "refresh_token", "refresh_token", "authorization_code", "refresh_token", "authorization_code", "refresh_token", "authorization_code", "refresh_token", "authorization_code", "refresh_token", "refresh_token", "authorization_code")
+	if opened.Load() != 6 {
+		t.Errorf("pages opened = %d, want 6", opened.Load())
+	}
+
+	// A return with this sign-in's state and an error fails the call, with a retryable error for RFC 6749's passing
+	// failures, such as temporarily_unavailable, and with a refusal otherwise, such as when the user declines.
+	<-pages
+	expire()
+	var pageError string
+	declined := start(func(u string) error {
+		au, err := url.Parse(u)
+		if err != nil {
+			return err
+		}
+		return browser(redirect + "?" + url.Values{"error": {pageError}, "state": {au.Query().Get("state")}}.Encode())
+	})
+	for _, pageError = range []string{"temporarily_unavailable", "access_denied"} {
+		_, err := declined.Token(t.Context())
+		if err == nil || errors.As(err, new(SignInRefusedError)) != (pageError == "access_denied") || !strings.Contains(err.Error(), pageError) {
+			t.Errorf("page error %s: token error = %v, want one that gives the page's error, a SignInRefusedError only for access_denied", pageError, err)
+		}
+		if page := <-pages; !strings.Contains(page, "Signing in to Temporal Cloud failed") {
+			t.Errorf("page error %s: page = %q, want one that says the sign-in failed", pageError, page)
+		}
+	}
+
+	// When the login cannot be saved, here because temporalio in the config directory is a file, the server keeps the
+	// login in memory and refreshes it from there, opening no page.
+	refuseRefresh = false
+	t.Setenv("HOME", t.TempDir())
+	unusable, err := loginPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Dir(unusable)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Dir(unusable), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unsaved := start(browser)
+	if got, err := unsaved.Token(t.Context()); got != "access-8" || err != nil {
+		t.Errorf("unsaved sign-in: token = %q, %v; want access-8", got, err)
+	}
+	<-pages
+	pagesBefore := opened.Load()
+	unsaved.mu.Lock()
+	unsaved.token.Expiry = time.Now().Add(-time.Second)
+	unsaved.mu.Unlock()
+	if got, err := unsaved.Token(t.Context()); got != "access-9" || err != nil || opened.Load() != pagesBefore {
+		t.Errorf("unsaved login expired: token = %q, %v, new pages %d; want access-9 from a refresh and no new page", got, err, opened.Load()-pagesBefore)
+	}
+
+	// When the saved login is older than the one in memory, the server refreshes the one in memory.
+	t.Setenv("HOME", home)
+	if err := save(&oauth2.Token{AccessToken: "access-1", RefreshToken: "refresh-1", TokenType: "Bearer", Expiry: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	unsaved.mu.Lock()
+	unsaved.token.Expiry = time.Now().Add(-time.Second)
+	unsaved.mu.Unlock()
+	if got, err := unsaved.Token(t.Context()); got != "access-10" || err != nil || opened.Load() != pagesBefore {
+		t.Errorf("older saved login: token = %q, %v, new pages %d; want access-10 from a refresh and no new page", got, err, opened.Load()-pagesBefore)
+	}
+	if got := saved().AccessToken; got != "access-10" {
+		t.Errorf("older saved login: saved access token = %q, want access-10", got)
 	}
 }

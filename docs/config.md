@@ -196,7 +196,7 @@ Rules should match only claims that users and their agents can't set, such as th
 
 ## `allow_writes`
 
-Optional, default `false`. Unless it's `true`, the server is read-only, and agents don't see `start_workflow` at all. With `allow_writes: true` and no `authorization`, every caller can start the workflows in each target's `workflows`. With `authorization`, users can start only the workflow types their profiles give, as described under [`authorization`](#authorization). Either way, the target's credential needs write access too (see [`targets`](#targets)). Runs that agents start record `temporal-mcp` as their identity. When users sign in, that's followed by a colon and the user's `sub` claim.
+Optional, default `false`. Unless it's `true`, the server is read-only, and agents don't see `start_workflow` at all. With `allow_writes: true` and no `authorization`, every caller can start the workflows in each target's `workflows`. With `authorization`, users can start only the workflow types their profiles give, as described under [`authorization`](#authorization). Either way, the target's credential needs write access too (see [`targets`](#targets)). Runs that agents start record `temporal-mcp` as their identity. When users sign in to the server over HTTP, that's followed by a colon and the user's `sub` claim.
 
 To turn writes off on a server with `authorization`, set `allow_writes` to `false` or remove it. Profiles can keep their write settings, and the server ignores them until you turn writes back on. With [`--watch-config`](#--watch-config), this takes effect without a restart.
 
@@ -215,7 +215,9 @@ Optional, default `8s`. When the server gets SIGINT or SIGTERM, or when stdin cl
 
 ## `--stdio` mode
 
-With `--stdio`, the config has `targets`, and optionally `codecs`, `allow_writes`, `audit_log_file`, `error_log_file` and `shutdown_timeout`. It can't have `listen`, `listen_tls`, `auth`, `authorization`, a codec's `passthrough_headers` or `token_exchange`. There's no sign-in, so the targets' credentials decide what the developer can read. With `allow_writes: true`, the developer can also start the workflows in each target's `workflows`. Since stdout carries MCP, audit records go to stderr unless `audit_log_file` is set.
+With `--stdio`, the config has `targets`, and optionally `codecs`, `allow_writes`, `audit_log_file`, `error_log_file` and `shutdown_timeout`. It can't have `listen`, `listen_tls`, `auth`, `authorization` or a codec's `passthrough_headers`. With targets, there's no sign-in, so the targets' credentials decide what the developer can read. With `allow_writes: true`, the developer can also start the workflows in each target's `workflows`. Since stdout carries MCP, audit records go to stderr unless `audit_log_file` is set.
+
+For Temporal Cloud, the config can instead be a token exchange config with an empty `token_exchange`. Then the server signs in as the developer in their browser, and calls Temporal Cloud with the developer's own permissions, as [With `--stdio`](token-exchange-config.md#with---stdio) describes.
 
 The agent picks the directory it launches the server in, so give `--config` as an absolute path. The server also sees only the environment that the agent passes it. So in the agent's MCP config, set `SSL_CERT_FILE` and the variables your `env` secrets name, or use `file` secrets.
 
@@ -225,7 +227,7 @@ With `--watch-config`, the server reloads its config while it runs, so that a ch
 
 Tool calls that start after a reload use the new config, and calls already in progress finish with the old one. The server logs each reload, along with the targets it added, removed and changed. If the new config is invalid, the server logs why and keeps the last good one until the file changes again or it gets SIGHUP.
 
-Changing `listen`, `listen_tls`, `auth`, `audit_log_file` or `error_log_file` needs a restart. Until then, the server ignores the whole new config, including any changes in it that could otherwise reload, and logs which of these changed.
+Changing `listen`, `listen_tls`, `auth`, `audit_log_file` or `error_log_file`, or switching to or from a [token exchange config](token-exchange-config.md), needs a restart. Until then, the server ignores the whole new config, including any changes in it that could otherwise reload, and logs which of these changed.
 
 The server keeps the environment it started with. If a new config has an `env` secret that names a variable the server started without, that config doesn't load until a restart. For secrets you add while the server runs, use `file` secrets, and put each new secret in place before the config that uses it. The server doesn't watch workflow files, so if you change only a workflow file, send the server SIGHUP.
 

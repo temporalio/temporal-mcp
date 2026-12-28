@@ -1,0 +1,5 @@
+# A developer's config for --stdio on Temporal Cloud: the server signs in to
+# Temporal Cloud as the developer, in their browser, and Temporal Cloud decides
+# which namespaces the developer can use.
+# See docs/token-exchange-config.md.
+token_exchange: {}

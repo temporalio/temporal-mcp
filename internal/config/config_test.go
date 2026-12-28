@@ -224,7 +224,16 @@ func TestParseStdio(t *testing.T) {
 		{"empty auth", "auth:\n" + validTargets, []string{"auth: not allowed with --stdio"}},
 		{"authorization", validTargets + validAuthorization, []string{"authorization: not allowed with --stdio"}},
 		{"codec authorization header with no value", validTargets + "codecs:\n  c:\n    endpoint: https://codec.example.com\n    authorization_header:\n", []string{`codecs: "c": authorization_header: exactly one of env or file is required`}},
-		{"token exchange", "token_exchange:\n", []string{"token_exchange: not allowed with --stdio"}},
+		{"token exchange with no value", "token_exchange:\n", nil},
+		{"token exchange with namespaces", "shutdown_timeout: 500ms\ntoken_exchange: {}\nnamespaces:\n  prod.abc12:\n    aliases: [production]\n    address: vpce-1.example.com:7233\n" + orderWorkflows, nil},
+		{"token exchange with exchange and HTTP keys", "listen: 127.0.0.1:8080\ntoken_exchange: {resource: https://mcp.example.com/mcp, required_scopes: [s], client_id: c, private_key: {file: k}}\n" +
+			"codecs:\n  c:\n    endpoint: https://codec.example.com\n    passthrough_headers: [{name: X-Tenant-Id}]\n", []string{
+			`listen, token_exchange: resource, token_exchange: required_scopes, token_exchange: client_id, token_exchange: private_key, codecs: "c": passthrough_headers: not allowed with --stdio`,
+		}},
+		{"token exchange with an empty exchange key and a bad namespace", "token_exchange: {client_id: }\nnamespaces:\n  payments-prod: {}\n", []string{
+			"token_exchange: client_id: not allowed with --stdio",
+			`namespaces: "payments-prod": not a namespace ID`,
+		}},
 		{"codec passthrough headers", validTargets + "codecs:\n  c:\n    endpoint: https://codec.example.com\n    passthrough_headers: [{name: X-Tenant-Id}]\n", []string{`codecs: "c": passthrough_headers: not allowed with --stdio`}},
 		{"every key and a bad target", "listen: 127.0.0.1:8080\nlisten_tls:\ntargets:\n  - {name: a}\n" + auth + validAuthorization, []string{
 			"listen, listen_tls, auth, authorization: not allowed with --stdio",
@@ -232,7 +241,7 @@ func TestParseStdio(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ParseStdio([]byte(tt.yaml), "")
+			_, err := ParseStdio([]byte(tt.yaml), "testdata")
 			if tt.want == nil {
 				if err != nil {
 					t.Fatal(err)
@@ -340,6 +349,7 @@ func TestCheckSecrets(t *testing.T) {
 			"none":  {},
 			"valid": {AuthorizationHeader: &Secret{File: valid}},
 		},
+		Auth:          &Auth{},
 		TokenExchange: &TokenExchange{PrivateKey: Secret{File: valid}},
 	}
 	want := "targets[0]: api_key: open " + missing + ": no such file or directory\n" +
@@ -363,6 +373,9 @@ func TestCheckSecrets(t *testing.T) {
 	cfg.TokenExchange.PrivateKey.File = pkcs1
 	if err := cfg.CheckSecrets(); err != nil {
 		t.Errorf("CheckSecrets of readable secrets = %v, want no error", err)
+	}
+	if err := (&Config{TokenExchange: &TokenExchange{}}).CheckSecrets(); err != nil {
+		t.Errorf("CheckSecrets of a --stdio token exchange config = %v, want no error", err)
 	}
 }
 

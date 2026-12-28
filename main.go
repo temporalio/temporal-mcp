@@ -24,6 +24,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/temporalio/temporal-mcp/internal/config"
+	"github.com/temporalio/temporal-mcp/internal/identity"
 	"github.com/temporalio/temporal-mcp/internal/payload"
 	"github.com/temporalio/temporal-mcp/internal/server"
 	"github.com/temporalio/temporal-mcp/internal/temporal"
@@ -119,7 +120,12 @@ func run(args []string, stdin io.ReadCloser, stdout io.WriteCloser, stderr io.Wr
 	case cfg.ListenTLS != nil:
 		mcpTransport = "https"
 	}
-	clients, payloads, err := openTargets(cfg, mcpTransport, logger)
+	// Every config's clients share one sign-in, which only a token exchange config with --stdio uses, so that a reload keeps the login.
+	signIn := identity.NewSignIn(stderr, logger)
+	open := func(cfg *config.Config) (*temporal.Clients, *payload.Renderer, error) {
+		return openTargets(cfg, mcpTransport, logger, signIn)
+	}
+	clients, payloads, err := open(cfg)
 	if err != nil {
 		return fmt.Errorf("invalid config %s: %w", *configPath, err)
 	}
@@ -141,7 +147,7 @@ func run(args []string, stdin io.ReadCloser, stdout io.WriteCloser, stderr io.Wr
 		ticker := time.NewTicker(configPollInterval)
 		defer ticker.Stop()
 		read := func() ([]byte, error) { return os.ReadFile(*configPath) }
-		go watchConfig(signals, read, data, ticker.C, hup, reloadConfig(s, &current, parse, mcpTransport, logger))
+		go watchConfig(signals, read, data, ticker.C, hup, reloadConfig(s, &current, parse, open, logger))
 	}
 	timeout := func() time.Duration { return cmp.Or(current.Load().ShutdownTimeout, config.DefaultShutdownTimeout) }
 	if *stdio {
@@ -249,12 +255,12 @@ func shutdown(drain func(context.Context) error, timeout time.Duration, cancelCa
 	return nil
 }
 
-// openTargets checks cfg's secrets and returns the clients and the payload
-// renderer for its targets.
-func openTargets(cfg *config.Config, mcpTransport string, logger *slog.Logger) (*temporal.Clients, *payload.Renderer, error) {
+// openTargets checks cfg's secrets and returns the clients, which sign in with
+// signIn, and the payload renderer for its targets.
+func openTargets(cfg *config.Config, mcpTransport string, logger *slog.Logger, signIn *identity.SignIn) (*temporal.Clients, *payload.Renderer, error) {
 	// Reported with NewClients' errors, so that a bad secret doesn't hide them.
 	secretsErr := cfg.CheckSecrets()
-	clients, err := temporal.NewClients(cfg, mcpTransport, name, version, logger)
+	clients, err := temporal.NewClients(cfg, mcpTransport, name, version, logger, temporal.WithSignIn(signIn))
 	if err != nil {
 		return nil, nil, errors.Join(secretsErr, err)
 	}

@@ -64,7 +64,7 @@ Once your app runs workflows on the dev server, or once you add your own namespa
 
 ### Add your own namespaces
 
-To use your Temporal Cloud or self-hosted namespaces, add a target for each one to your config. The `payments-staging` target in [examples/stdio-config.yaml](examples/stdio-config.yaml) shows a Temporal Cloud namespace with an API key, and [docs/config.md](docs/config.md) documents every field.
+To use your Temporal Cloud or self-hosted namespaces, add a target for each one to your config. The `payments-staging` target in [examples/stdio-config.yaml](examples/stdio-config.yaml) shows a Temporal Cloud namespace with an API key, and [docs/config.md](docs/config.md) documents every field. For Temporal Cloud, you can instead sign in as yourself in your browser, with a [token exchange config](docs/token-exchange-config.md#with---stdio) in place of targets.
 
 A self-hosted cluster needs Temporal Server 1.28 or later. Older versions are not supported.
 
@@ -84,7 +84,7 @@ Without `--stdio`, `temporal-mcp` serves MCP at `/mcp` on the config's `listen` 
 
 ## Audit records and logs
 
-`temporal-mcp` writes an audit record of each tool call that passes the token check to stdout, as one line of JSON, and its logs to stderr. With `--stdio`, both go to stderr, and each record's `issuer` and `subject` are null because there is no token. [`audit_log_file` and `error_log_file`](docs/config.md#audit_log_file-and-error_log_file) send the audit records and the logs to files instead.
+`temporal-mcp` writes an audit record of each tool call that passes the token check to stdout, as one line of JSON, and its logs to stderr. With `--stdio`, both go to stderr, and each record's `issuer` and `subject` are null. [`audit_log_file` and `error_log_file`](docs/config.md#audit_log_file-and-error_log_file) send the audit records and the logs to files instead.
 
 ## Build from source
 

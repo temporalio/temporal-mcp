@@ -1,7 +1,8 @@
 // Package temporal provides one Temporal client per target, plus a Cloud Ops API
 // client for each Temporal Cloud target with an API key, or one for a token exchange
 // config, and limits the calls each tool can make through them. Each call's API key
-// or Temporal token comes from a credential that sees the caller.
+// or Temporal token comes from a credential that sees the caller, or, for a token
+// exchange config with --stdio, from the server's own sign-in to Temporal Cloud.
 package temporal
 
 import (
@@ -44,14 +45,23 @@ type Clients struct {
 	// With a token exchange config: the Cloud Ops API client, and how to dial a namespace.
 	ops  *cloudclient.Client
 	dial func(config.Target) (client.Client, error)
+	// signInCred, with a token exchange config with --stdio, is the credential of every call.
+	signInCred credential
 }
 
-// An Option changes how NewClients connects. Options are for tests.
+// An Option changes how NewClients connects. Options other than WithSignIn are for tests.
 type Option func(*options)
 
 type options struct {
 	rootCAs         *x509.CertPool
 	cloudOpsAddress string
+	signIn          *identity.SignIn
+}
+
+// WithSignIn makes the clients of a token exchange config with --stdio, which has no auth section, call Temporal
+// Cloud with the access tokens of s.
+func WithSignIn(s *identity.SignIn) Option {
+	return func(o *options) { o.signIn = s }
 }
 
 // WithRootCAs makes the clients trust only the CAs in pool, rather than the system's, when they connect to targets over TLS.
@@ -71,7 +81,8 @@ func WithPlaintextCloudOpsAPI(address string) Option {
 // modes in the client-version header, such as
 // "1.4.0 (transport=https; sso=true; issuer=id.example.com; credential=api_key)",
 // where transport is mcpTransport (stdio, http or https), sso and issuer come
-// from cfg.Auth with the issuer's host escaped by escapeIssuer, and credential is
+// from cfg.Auth, or from Temporal Cloud's issuer for a token exchange config, with
+// the issuer's host escaped by escapeIssuer, and credential is
 // api_key, mtls, token_exchange or none. The gRPC user agent starts with name, a
 // slash and the client-version. The clients log to logger. It fails if a client
 // certificate cannot be loaded, if a target's address cannot be parsed, or if a
@@ -82,13 +93,23 @@ func NewClients(cfg *config.Config, mcpTransport, name, version string, logger *
 		opt(&o)
 	}
 	sso := "sso=false"
-	if cfg.Auth != nil {
-		issuer, _ := url.Parse(cfg.Auth.Issuer)
-		sso = "sso=true; issuer=" + escapeIssuer(issuer.Hostname())
+	if cfg.Auth != nil || cfg.TokenExchange != nil {
+		issuer := config.TemporalCloudIssuer
+		if cfg.Auth != nil {
+			issuer = cfg.Auth.Issuer
+		}
+		u, _ := url.Parse(issuer)
+		sso = "sso=true; issuer=" + escapeIssuer(u.Hostname())
 	}
 	c := &Clients{name: name, byName: map[string]client.Client{}, cloud: map[string]*cloudclient.Client{}}
 	if e := cfg.TokenExchange; e != nil {
-		cred := exchangeCredential(identity.TokenExchange(cfg.Auth, e, logger))
+		var cred credential
+		if cfg.Auth != nil {
+			cred = exchangeCredential(identity.TokenExchange(cfg.Auth, e, logger))
+		} else {
+			cred = signInCredential(o.signIn.Token)
+			c.signInCred = cred
+		}
 		clientVersion := fmt.Sprintf("%s (transport=%s; %s; credential=token_exchange)", version, mcpTransport, sso)
 		c.dial = func(t config.Target) (client.Client, error) {
 			return lazyClient(t, name, clientVersion, cred, o.rootCAs, logger)
@@ -170,6 +191,16 @@ func (c *Clients) Close() {
 	}
 }
 
+// SignIn, with a token exchange config with --stdio, signs in to Temporal Cloud unless the server has a login already,
+// failing as a Temporal call made without a login would. With other configs, it does nothing.
+func (c *Clients) SignIn(ctx context.Context) error {
+	if c.signInCred == nil {
+		return nil
+	}
+	_, err := c.signInCred(ctx, nil, nil)
+	return err
+}
+
 // maxNamespaces is the most namespaces whose clients Clients keeps between tool calls with a token exchange config.
 const maxNamespaces = 100
 
@@ -212,9 +243,20 @@ func apiKeyCredential(k *config.Secret, logger *slog.Logger) credential {
 	}
 }
 
-// TokenExchangeFailed is the message of the error of a Temporal call whose caller's access token could not be
+// tokenExchangeFailed is the message of the error of a Temporal call whose caller's access token could not be
 // exchanged for a Temporal token.
-const TokenExchangeFailed = "your access token could not be exchanged for a Temporal token; the cause is in this server's log"
+const tokenExchangeFailed = "your access token could not be exchanged for a Temporal token; the cause is in this server's log"
+
+// signInFailed begins a Temporal call's error message when the server could not sign in to Temporal Cloud. The cause
+// follows it.
+const signInFailed = "could not sign in to Temporal Cloud: "
+
+// UserTokenFailed reports whether msg is the message of the error of a Temporal call that got no token, because the
+// caller's access token could not be exchanged or the server could not sign in. The failure is the caller's, and not
+// that of the call's target.
+func UserTokenFailed(msg string) bool {
+	return msg == tokenExchangeFailed || strings.HasPrefix(msg, signInFailed)
+}
 
 func exchangeCredential(exchange func(context.Context, *identity.Caller) (string, error)) credential {
 	return func(ctx context.Context, caller *identity.Caller, _ *config.Target) (string, error) {
@@ -227,17 +269,35 @@ func exchangeCredential(exchange func(context.Context, *identity.Caller) (string
 		case err != nil && ctx.Err() != nil:
 			return "", status.FromContextError(ctx.Err()).Err()
 		case errors.As(err, new(identity.ExchangeRefusedError)):
-			return "", status.Error(codes.PermissionDenied, TokenExchangeFailed)
+			return "", status.Error(codes.PermissionDenied, tokenExchangeFailed)
 		case errors.As(err, &limited):
-			st := status.New(codes.ResourceExhausted, TokenExchangeFailed)
+			st := status.New(codes.ResourceExhausted, tokenExchangeFailed)
 			if limited.RetryAfter > 0 {
 				st, _ = st.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(limited.RetryAfter)})
 			}
 			return "", st.Err()
 		case err != nil:
-			return "", status.Error(codes.Unavailable, TokenExchangeFailed)
+			return "", status.Error(codes.Unavailable, tokenExchangeFailed)
 		}
 		return token, nil
+	}
+}
+
+// signInCredential returns the credential whose every call gets the access token that token returns, which needs no
+// caller. A refused sign-in fails the call as PermissionDenied, as a refused exchange does, and any other failure as
+// Unavailable.
+func signInCredential(token func(context.Context) (string, error)) credential {
+	return func(ctx context.Context, _ *identity.Caller, _ *config.Target) (string, error) {
+		t, err := token(ctx)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return "", status.FromContextError(ctx.Err()).Err()
+		case errors.As(err, new(identity.SignInRefusedError)):
+			return "", status.Error(codes.PermissionDenied, signInFailed+err.Error())
+		case err != nil:
+			return "", status.Error(codes.Unavailable, signInFailed+err.Error())
+		}
+		return t, nil
 	}
 }
 

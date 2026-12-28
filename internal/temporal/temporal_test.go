@@ -397,8 +397,24 @@ func TestCredentialReceivesCallContext(t *testing.T) {
 	defer cancel()
 	ctx = WithTool(identity.WithCaller(ctx, caller), "t", []string{workflowservice.WorkflowService_GetSystemInfo_FullMethodName}, []string{"a"})
 	_, err = waiting.WorkflowService().GetSystemInfo(ctx, &workflowservice.GetSystemInfoRequest{})
-	if code := serviceerror.ToStatus(err).Code(); code != codes.DeadlineExceeded || strings.Contains(err.Error(), TokenExchangeFailed) {
-		t.Errorf("a call whose deadline ends during the exchange failed with %v, want DeadlineExceeded without %q", err, TokenExchangeFailed)
+	if code := serviceerror.ToStatus(err).Code(); code != codes.DeadlineExceeded || strings.Contains(err.Error(), tokenExchangeFailed) {
+		t.Errorf("a call whose deadline ends during the exchange failed with %v, want DeadlineExceeded without %q", err, tokenExchangeFailed)
+	}
+}
+
+func TestSignInCredential(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{"refused", identity.SignInRefusedError{Err: errors.New(`the sign-in page returned error "access_denied"`)}, codes.PermissionDenied},
+		{"failed", errors.New("the sign-in page was not completed within 5m0s"), codes.Unavailable},
+	} {
+		_, err := signInCredential(func(context.Context) (string, error) { return "", tt.err })(t.Context(), nil, nil)
+		if st := serviceerror.ToStatus(err); st.Code() != tt.want || !UserTokenFailed(st.Message()) || !strings.HasSuffix(st.Message(), tt.err.Error()) {
+			t.Errorf("%s: err = %v, want %v with a message that says the sign-in failed and gives the cause", tt.name, err, tt.want)
+		}
 	}
 }
 
